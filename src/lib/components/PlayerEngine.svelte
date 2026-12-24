@@ -8,11 +8,13 @@
     import { client } from "$lib/ephaptic";
     import { settingsState } from "$lib/state/settings.svelte";
     import { goto } from "$app/navigation";
-    import { untrack, onDestroy } from "svelte";
+    import { untrack, onDestroy, tick } from "svelte";
     import {
         playerState,
         cache,
+        playbackArrival,
         loadTrack,
+        loadTrackLyrics,
         resetState,
         applyCache,
         nextTrack,
@@ -31,6 +33,7 @@
         setShuffle,
         setRepeat,
         refreshAutoplay,
+        recordPlaybackWait,
         isRadioContext,
     } from "$lib/state/player.svelte";
     import { libraryState } from "$lib/state/library.svelte";
@@ -43,19 +46,25 @@
     import { updateThumbnailUrl, getThumbnailUrl, artistNames } from "$lib/utils";
     import { isCoverUrl } from "$lib/covers";
     import type { Song } from "$lib/schema";
-    import { isAndroid } from '$lib/platform';
+    import { isMobile } from '$lib/platform';
     import AndroidPlayer from './AndroidPlayer.svelte';
     import { androidPreferences } from '$lib/state/android.svelte';
     import { ScrobbleTracker } from '$lib/scrobbling/tracker';
     import {
         airplay,
         airplaySeek,
+        canShareAudio,
+        stopAirPlay,
         airplaySetPaused,
         airplaySetVolume,
         handoffToAirPlay,
     } from '$lib/state/airplay.svelte';
+    import { isLiveRadio, stationStream } from '$lib/live-radio';
+    import { listeningActivity } from '$lib/discord-presence';
 
     let audio = $state<HTMLAudioElement>();
+    let radioAudio = $state<HTMLAudioElement>();
+    const liveRadio = $derived(isLiveRadio(playerState.currentTrack?.id));
     const scrobbler = new ScrobbleTracker(
         (track) => { void client.scrobbleNowPlaying(track).catch(() => {}); },
         (track, startedAt, listened) => { void client.scrobbleSubmit(track, startedAt, listened).catch(() => {}); },
@@ -94,8 +103,33 @@
         return () => setTimeout(() => URL.revokeObjectURL(url), 2000);
     });
 
+    function resumeAudio(player: HTMLAudioElement, source: string) {
+        if (player !== audio || source !== src || playerState.paused || restoreAt !== null || !player.paused) return;
+        // Replacing a source can interrupt play(). It must not pause a newer
+        // track or surface as an unhandled renderer rejection.
+        void player.play().catch((error: DOMException) => {
+            if (player !== audio || source !== src || error.name === 'AbortError') return;
+            if (!player.error) playerState.paused = true;
+        });
+    }
+
     $effect(() => {
-        if (audio) analyser.attach(audio);
+        const player = audio, source = src;
+        const shouldPause = playerState.paused || restoreAt !== null;
+        if (!player || !source || liveRadio) return;
+        if (shouldPause) { player.pause(); return; }
+        // Let Svelte apply the new src before asking the browser to play it.
+        void tick().then(() => resumeAudio(player, source));
+    });
+
+    $effect(() => {
+        const audible = liveRadio ? radioAudio : audio;
+        if (!audible) return;
+        analyser.attach(audible);
+        return () => {
+            audible.pause();
+            analyser.detach(audible);
+        };
     });
 
     $effect(() => {
@@ -110,7 +144,11 @@
 
     $effect(() => {
         const stream = playerState.stream;
-        if (!airplay.active || !stream?.data?.byteLength) return;
+        if (!airplay.active || !stream) return;
+        if (!canShareAudio(stream)) {
+            untrack(() => void stopAirPlay());
+            return;
+        }
         const position = untrack(() => playerState.currentTime || 0);
         const volume = untrack(() => (playerState.muted ? 0 : playerState.volume));
         const paused = untrack(() => playerState.paused);
@@ -140,6 +178,51 @@
         const target = Math.min(here + AIRPLAY_LEAD, playerState.duration || here + AIRPLAY_LEAD);
         if (Math.abs(airplay.position - target) > 0.7) untrack(() => void airplaySeek(target));
     });
+    $effect(() => {
+        if (liveRadio && playerState.paused && playerState.stream) playerState.isLoading = false;
+    });
+
+    $effect(() => {
+        const element = radioAudio;
+        const station = stationStream(playerState.currentTrack?.id);
+        if (!element || !station || playerState.paused || playerState.stream?.url !== station) return;
+        playerState.isLoading = true;
+        let stopped = false;
+        const timer = setTimeout(() => {
+            if (!stopped) failLiveRadio('The station did not respond. Try tuning in again.');
+        }, 15_000);
+        // Each tune reconnects to the station's live edge.
+        void client.radioStream(station).then((source) => {
+            if (stopped) return;
+            element.src = source;
+            return element.play();
+        }).then(() => {
+            if (!stopped) liveRadioReady();
+        }).catch(() => {
+            if (!stopped) failLiveRadio('Could not connect to the station. Try tuning in again.');
+        }).finally(() => clearTimeout(timer));
+        return () => {
+            stopped = true;
+            clearTimeout(timer);
+            element.pause();
+            element.removeAttribute('src');
+            element.load();
+            void client.radioStop().catch(() => {});
+        };
+    });
+
+    function liveRadioReady() {
+        if (!isLiveRadio(playerState.currentTrack?.id) || playerState.paused) return;
+        playerState.isLoading = false;
+        if (!isMobile) analyser.resume();
+    }
+
+    function failLiveRadio(reason: string) {
+        if (!isLiveRadio(playerState.currentTrack?.id) || playerState.paused) return;
+        playerState.paused = true;
+        playerState.isLoading = false;
+        toasts.error(reason);
+    }
 
     /* -------------------------- session restore --------------------------- */
 
@@ -151,7 +234,7 @@
     (function restoreSession() {
         try {
             const saved = JSON.parse(localStorage.getItem(SESSION_KEY) || "null");
-            if (!saved?.track) return;
+            if (!saved?.track || isLiveRadio(saved.track.id)) return;
             restoreAt = saved.time ?? 0;
             playerState.currentTrack = saved.track;
             restoringTrack = playerState.currentTrack;
@@ -179,6 +262,7 @@
     function saveSession() {
         const track = playerState.currentTrack;
         if (!track) return localStorage.removeItem(SESSION_KEY);
+        if (isLiveRadio(track.id)) return;
         const playlist = playerState.currentPlaylist;
         const snapshot = $state.snapshot(track) as Song;
         // Don't persist raw cover bytes into localStorage.
@@ -206,14 +290,60 @@
 
     let failCount = 0;
     let streamTrackId = $state<string>();
+    let bufferedRetry = '';
+    let readyTrackId = $state<string>();
+
+    async function audioSourceError(error?: Error) {
+        const track = playerState.currentTrack;
+        if (!track || !playerState.stream) return;
+        const url = playerState.stream.url;
+        if ((url?.startsWith('zeta-media:') || url?.startsWith('zeta-buffer:')) && bufferedRetry !== track.id) {
+            bufferedRetry = track.id;
+            const position = playerState.currentTime;
+            const paused = playerState.paused;
+            cache.delete(track.id);
+            playerState.stream = null;
+            playerState.isLoading = true;
+            try {
+                await loadTrack(track, false);
+                if (playerState.currentTrack?.id !== track.id) return;
+                applyCache(cache.get(track.id));
+                playerState.paused = paused;
+                if (isMobile && position > 0) restoreAt = position;
+                loadTrackLyrics(track);
+                if (position > 0 && audio) {
+                    audio.addEventListener('loadedmetadata', () => {
+                        if (playerState.currentTrack?.id === track.id && audio) audio.currentTime = position;
+                    }, { once: true });
+                }
+            } catch (error) {
+                handlePlaybackFailure(track, error);
+            }
+            return;
+        }
+        handlePlaybackFailure(track, error ?? new Error('This track could not be played.'));
+    }
 
     function handlePlaybackFailure(track: Song, err: unknown) {
         if (playerState.currentTrack?.id !== track.id) return;
+        if (playbackArrival?.id === track.id) {
+            playbackArrival.finish(false);
+            playerState.isLoading = false;
+            playerState.paused = true;
+            return;
+        }
+        if (isLiveRadio(track.id)) {
+            failLiveRadio('Could not play this station. Try tuning in again.');
+            return;
+        }
 
         playerState.stream = null;
         playerState.isLoading = false;
         playerState.paused = true;
 
+        // A search video has its own stream. A failed background audio lookup
+        // must not advance the queue underneath that video.
+        if (ui.nowPlayingOpen && ui.nowPlayingMode === 'video' && ui.videoSearchPick?.trackId === track.id) return;
         const msg = (err as any)?.message ?? String(err);
 
         // Skip onward so playback keeps going — unless we've already skipped
@@ -236,7 +366,13 @@
 
     $effect(() => {
         const track = playerState.currentTrack;
+        const arrival = playbackArrival;
+        if (arrival && arrival.id !== track?.id) arrival.finish(false);
         untrack(() => {
+            if (track && arrival?.id === track.id) {
+                restoreAt = arrival.position;
+                restoringTrack = track;
+            }
             if (restoreAt !== null && track !== restoringTrack) {
                 restoreAt = null;
                 restoringTrack = null;
@@ -252,18 +388,40 @@
         }
 
         const loadingId = track.id;
+        readyTrackId = undefined;
+        bufferedRetry = '';
         let stale = false;
         untrack(() => {
             resetState();
             const done = () => {
                 if (stale || playerState.currentTrack?.id !== loadingId) return;
                 applyCache(cache.get(loadingId));
+                loadTrackLyrics(track);
+                if (isMobile && isLiveRadio(loadingId)) playerState.isLoading = true;
                 streamTrackId = loadingId;
                 failCount = 0;
-                if (restoreAt !== null) playerState.paused = true;
+                if (arrival?.id === loadingId && playbackArrival === arrival) playerState.paused = arrival.paused;
+                else if (restoreAt !== null || (ui.nowPlayingOpen && ui.nowPlayingMode === 'video' && ui.videoSearchPick?.trackId === loadingId)) {
+                    playerState.paused = true;
+                }
             };
             if (cache.has(track.id)) done();
-            else loadTrack(track).then(done).catch((err) => { if (!stale) handlePlaybackFailure(track, err); });
+            else {
+                const waitingSince = performance.now();
+                const reportWait = () => {
+                    if (!track.isDownloaded && /^(yt|js):/.test(loadingId) && restoreAt === null) {
+                        recordPlaybackWait(performance.now() - waitingSince);
+                    }
+                };
+                loadTrack(track).then(() => {
+                    if (!stale) reportWait();
+                    done();
+                }).catch((err) => {
+                    if (stale) return;
+                    reportWait();
+                    handlePlaybackFailure(track, err);
+                });
+            }
         });
         return () => { stale = true; };
     });
@@ -295,15 +453,16 @@
     // Preload whatever is up next (reactive: follows shuffle/queue changes).
     $effect(() => {
         const upcoming = getUpcomingTracks();
-        if (playerState.isLoading) return;
+        if (playerState.isLoading || playerState.paused || liveRadio || readyTrackId !== playerState.currentTrack?.id) return;
         let stale = false;
-        void (async () => {
+        async function preload() {
             for (const song of upcoming) {
                 if (stale) break;
                 await loadTrack(song).catch(() => {});
             }
-        })();
-        return () => { stale = true; };
+        }
+        const timer = setTimeout(() => void preload(), 200);
+        return () => { stale = true; clearTimeout(timer); };
     });
 
     // Autoplay: fetch similar songs as the queue runs low.
@@ -315,7 +474,9 @@
         void playerState.currentPlaylist?.tracks.length;
         // Suggestions get cleared when a new context starts (even for the same song).
         void playerState.autoplayTracks.length;
-        untrack(() => refreshAutoplay());
+        if (playerState.isLoading || playerState.paused) return;
+        const timer = setTimeout(() => void refreshAutoplay(), 450);
+        return () => clearTimeout(timer);
     });
 
     /* --------------------------- listening stats -------------------------- */
@@ -342,6 +503,7 @@
     function accumulatePlaytime() {
         const t = playerState.currentTime;
         const song = playerState.currentTrack;
+        if (isLiveRadio(song?.id)) return;
         if (song && !playerState.isLoading && playerState.stream) scrobbler.tick({
             id: song.id, title: song.title, artists: song.artists.map((artist) => artist.name),
             album: song.album?.title, duration: playerState.duration || song.duration,
@@ -355,7 +517,7 @@
         const track = playerState.currentTrack;
         if (track?.id !== statsTrack?.id) {
             untrack(() => flushListen());
-            statsTrack = track;
+            statsTrack = isLiveRadio(track?.id) ? null : track;
         }
     });
 
@@ -364,6 +526,7 @@
     /* -------------------------------- MPRIS ------------------------------- */
 
     function trackUrl(track: Song): string | undefined {
+        if (isLiveRadio(track.id)) return undefined;
         if (track.id.startsWith("yt:")) return `https://music.youtube.com/watch?v=${track.id.slice(3)}`;
         return undefined;
     }
@@ -476,7 +639,7 @@
 
     $effect(() => {
         const track = playerState.currentTrack;
-        if (isAndroid || !track || !("mediaSession" in navigator)) return;
+        if (isMobile || !track || !("mediaSession" in navigator)) return;
         navigator.mediaSession.metadata = new MediaMetadata({
             title: track.title,
             artist: artistNames(track),
@@ -486,12 +649,12 @@
     });
 
     $effect(() => {
-        if (isAndroid || !("mediaSession" in navigator)) return;
+        if (isMobile || !("mediaSession" in navigator)) return;
         navigator.mediaSession.playbackState = playerState.currentTrack ? (playerState.paused ? "paused" : "playing") : "none";
     });
 
     $effect(() => {
-        if (isAndroid || !("mediaSession" in navigator)) return;
+        if (isMobile || !("mediaSession" in navigator)) return;
         navigator.mediaSession.setActionHandler("play", () => (playerState.paused = false));
         navigator.mediaSession.setActionHandler("pause", () => (playerState.paused = true));
         navigator.mediaSession.setActionHandler("seekto", (d) => {
@@ -502,7 +665,7 @@
     });
 
     function updatePositionState() {
-        if (isAndroid || !playerState.currentTrack || !("mediaSession" in navigator) || !playerState.duration) return;
+        if (isMobile || !playerState.currentTrack || !("mediaSession" in navigator) || !playerState.duration) return;
         try {
             navigator.mediaSession.setPositionState({
                 duration: playerState.duration,
@@ -518,19 +681,21 @@
     // Discord draws the progress bar only with BOTH timestamps; presence
     // updates are rate-limited, so republish only on discrete events.
     let rpcToken = 0;
+    let rpcActive = false;
+    let rpcSeekTimer: ReturnType<typeof setTimeout> | undefined;
 
     function publishRPC() {
+        if (isMobile) return;
+        clearTimeout(rpcSeekTimer);
         const track = playerState.currentTrack;
         // Every publish invalidates any artwork lookup still in flight, so a
         // slow one can't land after a newer track's (or after a pause).
         const token = ++rpcToken;
-        if (!track || playerState.paused || !settingsState.discordRpcEnabled) {
-            client.clearRPC().catch(() => {});
+        if (!track || playerState.paused || playerState.isLoading || !settingsState.discordRpcEnabled) {
+            if (rpcActive) void client.clearRPC().catch(() => {});
+            rpcActive = false;
             return;
         }
-        const position = playerState.currentTime || 0;
-        const total = playerState.duration || track.duration || 0;
-        const now = Date.now();
         // Discord fetches the image itself, so only a real web URL works; the
         // biggest one is the least blurry. For local tracks without a public
         // thumbnail, the backend searches Apple Music using track metadata.
@@ -546,20 +711,15 @@
 
         client
             .rpcArtwork(track.id, urls, track.title, track.artists.map((artist) => artist.name), track.album?.title)
+            .catch(() => '')
             .then((art) => {
                 if (token !== rpcToken) return;
-                return client.setRPC({
-                    type: 2, // Listening
-                    details: track.title,
-                    state: artistNames(track),
-                    name: track.title,
-                    startTimestamp: Math.round(now - position * 1000),
-                    ...(total > 0 ? { endTimestamp: Math.round(now + Math.max(0, total - position) * 1000) } : {}),
-                    largeImageUrl: art,
-                    largeImageKey: art,
-                    smallImageText: "Zeta Music",
-                    smallImageKey: "zeta",
-                });
+                rpcActive = true;
+                return client.setRPC(listeningActivity({
+                    title: track.title, artist: artistNames(track), album: track.album?.title, cover: art,
+                    position: playerState.currentTime, duration: playerState.duration || track.duration || 0,
+                    now: Date.now(), live: isLiveRadio(track.id),
+                }));
             })
             .catch(console.error);
     }
@@ -570,9 +730,15 @@
         void playerState.currentTrack?.artists.map((artist) => artist.name).join("\u0000");
         void playerState.currentTrack?.album?.title;
         void playerState.paused;
+        void playerState.isLoading;
         void playerState.duration;
         void settingsState.discordRpcEnabled;
         untrack(() => publishRPC());
+    });
+    onDestroy(() => {
+        clearTimeout(rpcSeekTimer);
+        rpcToken++;
+        if (rpcActive) void client.clearRPC().catch(() => {});
     });
 
     /* ------------------------------ sleep timer --------------------------- */
@@ -589,6 +755,10 @@
     });
 
     function onEnded() {
+        if (liveRadio) {
+            failLiveRadio('The live stream ended. Tune in again to reconnect.');
+            return;
+        }
         scrobbler.finish();
         flushListen();
         if (ui.sleepAt === "track") {
@@ -634,7 +804,12 @@
         else if (k === "s") toggleShuffle();
         else if (k === "r") cycleRepeat();
         else if (k === "q") ui.toggleSidePanel("queue");
-        else if (k === "y") ui.toggleSidePanel("lyrics");
+        else if (k === "y" && !liveRadio) ui.toggleSidePanel("lyrics");
+        else if (liveRadio && k === "f") {
+            if (ui.nowPlayingOpen) ui.nowPlayingOpen = false;
+            else void goto("/music/radio");
+        }
+        else if (liveRadio && k === "v") ui.openNowPlaying("visualizer");
         else if (k === "f" && playerState.currentTrack) ui.nowPlayingOpen = !ui.nowPlayingOpen;
         else if (k === "v" && playerState.currentTrack) {
             // Cycle through full-screen player modes, then wrap around.
@@ -655,10 +830,13 @@
 
 <svelte:window onkeydown={onKey} onbeforeunload={() => { scrobbler.finish(); flushListen(); saveSession(); }} />
 
-{#if isAndroid}
+{#if isMobile}
 <AndroidPlayer
     uri={streamTrackId === playerState.currentTrack?.id ? playerState.stream?.nativeUri : undefined}
     track={playerState.currentTrack}
+    live={liveRadio}
+    loading={playerState.isLoading}
+    onready={() => { readyTrackId = streamTrackId; liveRadioReady(); if (playbackArrival?.id === streamTrackId) playbackArrival?.finish(true); }}
     bind:paused={playerState.paused}
     bind:currentTime={playerState.currentTime}
     bind:duration={playerState.duration}
@@ -667,18 +845,29 @@
     keepAwake={androidPreferences.keepAwake}
     onended={onEnded}
     ontimeupdate={accumulatePlaytime}
-    onerror={(error) => {
-        if (playerState.stream && playerState.currentTrack) handlePlaybackFailure(playerState.currentTrack, error);
-    }}
+    onerror={(error) => void audioSourceError(error)}
 />
+{:else if liveRadio}
+<audio
+    bind:this={radioAudio}
+    crossorigin="anonymous"
+    preload="none"
+    onended={onEnded}
+    onerror={() => failLiveRadio("This station is unavailable. Try tuning in again.")}
+></audio>
 {:else}
 <audio
     bind:this={audio}
-    bind:paused={playerState.paused}
     bind:currentTime={playerState.currentTime}
     bind:duration={playerState.duration}
-    autoplay={restoreAt === null}
+    crossorigin={src?.startsWith("zeta-media:") ? "anonymous" : undefined}
     {src}
+    oncanplay={() => {
+        if (audio && src && audio.currentSrc === src) {
+            resumeAudio(audio, src);
+            if (playbackArrival?.paused && playbackArrival.id === streamTrackId && !audio.seeking) playbackArrival.finish(true);
+        }
+    }}
     onloadedmetadata={() => {
         if (restoreAt !== null && audio) {
             audio.currentTime = Math.min(restoreAt, audio.duration || restoreAt);
@@ -687,6 +876,11 @@
     }}
     onended={onEnded}
     ontimeupdate={accumulatePlaytime}
+    onplaying={() => {
+        if (audio?.currentSrc !== src) return;
+        readyTrackId = streamTrackId;
+        if (playbackArrival?.id === streamTrackId) playbackArrival?.finish(true);
+    }}
     onplay={() => {
         analyser.resume();
         updatePositionState();
@@ -695,11 +889,9 @@
     onseeked={() => {
         updatePositionState();
         publishMpris(true);
-        untrack(() => publishRPC());
+        clearTimeout(rpcSeekTimer);
+        rpcSeekTimer = setTimeout(publishRPC, 250);
     }}
-    onerror={() => {
-        if (playerState.stream && playerState.currentTrack)
-            handlePlaybackFailure(playerState.currentTrack, new Error("This track could not be played."));
-    }}
+    onerror={() => void audioSourceError()}
 ></audio>
 {/if}

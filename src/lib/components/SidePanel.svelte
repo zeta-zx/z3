@@ -14,16 +14,18 @@
         playFromContext,
         setAutoplay,
         isRadioContext,
-        startRadio,
     } from "$lib/state/player.svelte";
     import { ui } from "$lib/state/ui.svelte";
     import { liquidGlass } from "$lib/liquid-glass";
-    import { trackMenu } from "$lib/actions";
+    import { radioFrom, saveCurrentRadio, trackMenu, whyThisSong } from "$lib/actions";
+    import { recommendationExplanation } from "$lib/playlist-recommendations";
     import { artistNames, formatTime } from "$lib/utils";
     import { flip } from "svelte/animate";
     import { fly } from "svelte/transition";
+    import { prefersReducedMotion } from "svelte/motion";
     import type { Song } from "$lib/schema";
 
+    let { embedded = false }: { embedded?: boolean } = $props();
     const upcoming = $derived(getUpcomingContext(60));
     const track = $derived(playerState.currentTrack);
 
@@ -66,10 +68,13 @@
         {:else}
             <span class="q-dur">{song.duration ? formatTime(song.duration) : ""}</span>
         {/if}
+        {#if recommendationExplanation(song)}
+            <button class="icon-btn sm" title="Why this song?" aria-label={`Why this song? ${song.title}`} onclick={() => whyThisSong(song)}><Icon name="info" /></button>
+        {/if}
     </div>
 {/snippet}
 
-<aside class="panel" use:liquidGlass={{ enabled: ui.glassOn, depth: 16, blur: 11 }} transition:fly={{ x: 60, duration: 420, opacity: 0 }}>
+<aside class="panel" class:embedded class:lyric-panel={ui.sidePanel === 'lyrics'} aria-label={ui.sidePanel === 'lyrics' ? 'Lyrics' : 'Queue'} use:liquidGlass={{ enabled: ui.glassOn && !embedded, depth: 16, blur: 11 }} transition:fly={{ x: 24, duration: ui.lite || prefersReducedMotion.current ? 0 : 245, opacity: 0.2 }}>
     <header>
         <div class="segmented">
             <button aria-pressed={ui.sidePanel === "queue"} onclick={() => (ui.sidePanel = "queue")}>
@@ -96,7 +101,12 @@
         <div class="scroll">
             {#if track}
                 <section>
-                    <h4>Now playing</h4>
+                    <div class="sec-head">
+                        <h4>Now playing</h4>
+                        {#if isRadioContext()}
+                            <button class="link" onclick={saveCurrentRadio}>Save this radio</button>
+                        {/if}
+                    </div>
                     <div class="q-row now">
                         <Cover thumbnails={track.thumbnails} title={track.title} size={48} radius="var(--r-xs)" />
                         <span class="q-text">
@@ -104,6 +114,9 @@
                             <span class="q-artist ellipsis"><ArtistLinks artists={track.artists} providerHint={track.id.startsWith("js:") ? "js" : "yt"} /></span>
                         </span>
                         <EqBars paused={playerState.paused} />
+                        {#if recommendationExplanation(track)}
+                            <button class="icon-btn sm" title="Why this song?" aria-label="Why this song?" onclick={() => whyThisSong(track)}><Icon name="info" /></button>
+                        {/if}
                     </div>
                 </section>
             {/if}
@@ -152,14 +165,18 @@
                         onclick={() => setAutoplay(!playerState.autoplay)}
                     ></button>
                 </div>
-                {#if playerState.autoplay}
+                {#if playerState.offlineRadio}
+                    <p class="hint">Playing songs available offline.</p>
+                {:else if playerState.autoplay}
                     {#if playerState.repeat === "all" && playerState.currentPlaylist && !isRadioContext()}
                         <p class="hint">Repeat is on, so “{playerState.currentPlaylist.name}” will loop. Turn repeat off to let Autoplay take over at the end.</p>
+                    {:else if playerState.autoplayExhausted && playerState.autoplaySeed}
+                        <p class="hint">No more close matches for “{playerState.autoplaySeed.title}”.</p>
                     {:else if playerState.autoplayTracks.length}
                         <p class="hint">Similar to “{playerState.autoplaySeed?.title}”, when your queue ends.</p>
                         <div role="list">
                             {#each playerState.autoplayTracks.slice(0, 10) as song (song.id)}
-                                {@render row(song, () => startRadio(song))}
+                                {@render row(song, () => radioFrom(song))}
                             {/each}
                         </div>
                     {:else}
@@ -167,6 +184,9 @@
                     {/if}
                 {:else}
                     <p class="hint">Playback stops when the queue ends.</p>
+                {/if}
+                {#if !playerState.offlineRadio}
+                    <button class="link" onclick={() => radioFrom(track ?? undefined, true)}>Start offline radio</button>
                 {/if}
             </section>
 
@@ -178,6 +198,20 @@
 </aside>
 
 <style>
+    .panel.embedded { grid-area:inspector; position:relative; inset:auto; width:auto; min-height:0; border-radius:12px; background:#16151a; box-shadow:none; backdrop-filter:none; }
+    .panel.embedded.lyric-panel { background:linear-gradient(150deg, color-mix(in srgb, var(--art-1) 19%, #18171a), #151419 76%); }
+    .embedded .lyrics-wrap { padding-inline:18px; }
+    /* Below the desktop minimum the panel floats over the workspace. */
+    @media (width < 880px) {
+        .panel.embedded { position:absolute; z-index:80; top:calc(var(--workspace-bar-h) + 8px); right:10px; bottom:92px; width:min(340px,calc(100vw - 20px)); box-shadow:0 16px 50px #0009; }
+    }
+    @media (min-width:880px) and (max-height:720px) {
+        .panel.embedded header { padding:10px 10px 6px 12px; }
+        .panel.embedded .scroll { padding-bottom:14px; }
+        .panel.embedded section { margin-top:10px; }
+        .panel.embedded .q-row { padding-block:4px; }
+        .panel.embedded .autoplay { margin-top:14px; padding-top:10px; }
+    }
     .panel {
         position: fixed;
         z-index: 40;

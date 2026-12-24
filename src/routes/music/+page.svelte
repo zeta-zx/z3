@@ -1,29 +1,39 @@
+<script module lang="ts">
+    import type { Artist, CollectionSummary, Song } from "$lib/schema";
+    let chartsCache: { at: number; lists: CollectionSummary[] } | undefined;
+    let homeCache: { at: number; key: string; songs: Song[]; similar: Artist[]; discover: Artist[] } | undefined;
+</script>
+
 <script lang="ts">
     import { goto } from "$app/navigation";
     import Icon from "$lib/components/Icon.svelte";
     import Cover from "$lib/components/Cover.svelte";
     import MediaCard from "$lib/components/MediaCard.svelte";
+    import { isLiveRadio } from "$lib/live-radio";
     import ArtistLinks from "$lib/components/ArtistLinks.svelte";
     import { client } from "$lib/ephaptic";
+    import { anniversaryWindow } from "$lib/listening-history";
+    import { onMount, untrack } from "svelte";
+    import { browser } from "$app/environment";
     import { libraryState, FAVOURITES_ID } from "$lib/state/library.svelte";
     import { playerState, playPlaylist, playTrack, togglePlay } from "$lib/state/player.svelte";
     import { statsState } from "$lib/state/stats.svelte";
     import { lyricsState } from "$lib/state/lyrics.svelte";
-    import { toasts } from "$lib/state/toast.svelte";
     import { ui } from "$lib/state/ui.svelte";
     import { collectionMenu, openPlaylist, openCollection, playCollection, radioFrom, trackMenu } from "$lib/actions";
-    import { filterPlaylistRecommendations, filterRecommendationsByArtist } from "$lib/playlist-recommendations";
+    import { filterPlaylistRecommendations, filterRecommendationsByArtist, offlineRadioTracks, rankRecommendationLists } from "$lib/playlist-recommendations";
     import { splitArtistCredits } from "$lib/music-metadata";
     import { formatLongDuration, slimSong } from "$lib/utils";
     import { tilt } from "$lib/tilt";
-    import type { Artist, CollectionSummary, Playlist, Song } from "$lib/schema";
+    import type { Playlist } from "$lib/schema";
 
     $effect(() => {
         statsState.load();
     });
 
-    $effect(() => {
-        void loadWorldwidePlaylists();
+    onMount(() => {
+        const timer = setTimeout(() => void loadWorldwidePlaylists(), 550);
+        return () => { clearTimeout(timer); recommendationRequest++; };
     });
 
     const hour = new Date().getHours();
@@ -46,6 +56,33 @@
             isDownloaded: false,
         };
     }
+
+    let anniversary = $state<StatSong[]>([]);
+    let anniversaryDate = $state<Date>();
+    const anniversaryTracks = $derived(anniversary.map(toSong));
+
+    onMount(() => {
+        let active = true;
+        let loadedDay = -1;
+        const loadAnniversary = async () => {
+            const { date, from, until } = anniversaryWindow();
+            if (from === loadedDay) return;
+            loadedDay = from;
+            anniversary = [];
+            try {
+                const { topSongs } = await client.statsSummary(10, { from, until });
+                if (active && loadedDay === from) {
+                    anniversary = topSongs;
+                    anniversaryDate = date;
+                }
+            } catch {
+                if (loadedDay === from) loadedDay = -1;
+            }
+        };
+        void loadAnniversary();
+        const timer = setInterval(() => void loadAnniversary(), 60_000);
+        return () => { active = false; clearInterval(timer); };
+    });
 
     const recent = $derived.by(() => {
         const seen = new Set<string>();
@@ -72,6 +109,31 @@
             .toSorted((a, b) => lastFavouritePlays![a.id] - lastFavouritePlays![b.id]).slice(0, 12);
     });
 
+    type MixSource = "recent" | "favourites" | "downloads";
+    function initialMixSource(): MixSource {
+        const saved = browser && localStorage.getItem("zeta:home-mix");
+        if (saved === "downloads" || (browser && !navigator.onLine)) return "downloads";
+        return saved === "favourites" ? "favourites" : "recent";
+    }
+    let mixSource = $state<MixSource>(initialMixSource());
+    const hasDownloads = $derived([...libraryState.tracks.values()].some((song) => song.isDownloaded));
+    const hasFavourites = $derived(!!libraryState.favourites?.tracks.length);
+
+    function changeMix(source: MixSource) {
+        if (source === mixSource) return;
+        mixSource = source;
+        localStorage.setItem("zeta:home-mix", source);
+        recommendations = [];
+        similarArtists = [];
+        discoveryArtists = [];
+        void loadRecommendations();
+    }
+
+    function playMix() {
+        if (!recommendations.length) return;
+        playPlaylist({ id: "home:mix", name: "Recommended for you", createdAt: Date.now(), isProtected: true, tracks: [...recommendations] }, 0, false);
+    }
+
     let recommendations = $state<Song[]>([]);
     let similarArtists = $state<Artist[]>([]);
     let discoveryArtists = $state<Artist[]>([]);
@@ -81,31 +143,22 @@
     let chartsStarted = false;
     let recommendationSource = $state("");
     let recommendationsLoading = $state(false);
+    let recommendationsUnavailable = $state(false);
     let recommendationRequest = 0;
     let recommendationStarted = false;
 
     async function loadWorldwidePlaylists() {
         if (chartsStarted) return;
         chartsStarted = true;
-        const queries = ["Top 100 Global", "Global Top Songs", "Viral 50 Global", "Worldwide Hits"];
-        const results = await Promise.allSettled(queries.map((query) => client.musicSearchPlaylists(query, "yt")));
-        const playlists = results.flatMap((result) => result.status === "fulfilled" ? result.value : []);
-        worldwidePlaylists = [...new Map(playlists.map((playlist) => [playlist.id, playlist])).values()].slice(0, 12);
+        if (chartsCache && Date.now() - chartsCache.at < 15 * 60_000) {
+            worldwidePlaylists = chartsCache.lists;
+        } else {
+            let lists = await client.musicSearchPlaylists("Top 100 Global", "yt").catch(() => []);
+            if (!lists.length) lists = await client.musicSearchPlaylists("Viral 50 Global", "yt").catch(() => []);
+            worldwidePlaylists = [...new Map(lists.map((list) => [list.id, list])).values()].slice(0, 12);
+            if (worldwidePlaylists.length) chartsCache = { at: Date.now(), lists: [...worldwidePlaylists] };
+        }
         chartsLoading = false;
-        const failure = results.find((result) => result.status === "rejected");
-        if (failure?.status === "rejected") toasts.error(failure.reason);
-    }
-
-    function lastfmSong(track: Awaited<ReturnType<typeof client.scrobbleTaste>>[number]): Song {
-        return {
-            id: track.id,
-            title: track.title,
-            artists: track.artists.map((name) => ({ name, thumbnails: [] })),
-            thumbnails: [],
-            album: track.album ? { title: track.album, artists: [], thumbnails: [] } : null,
-            duration: track.duration,
-            isDownloaded: false,
-        };
     }
 
     function selectTasteSeeds(songs: Song[], limit = 4) {
@@ -135,111 +188,111 @@
         return seeds;
     }
 
-    async function loadRecommendations() {
+    async function loadRecommendations(refresh = false) {
         const request = ++recommendationRequest;
-        recommendationsLoading = true;
-        recommendations = [];
-        similarArtists = [];
-        discoveryArtists = [];
-        let lastfmSongs: Song[] = [];
-        let lastfmArtists: string[] = [];
-        let heardSongs: Song[] = [];
-        let extendedSummary: Awaited<ReturnType<typeof client.statsSummary>> | null = null;
-        try {
-            const [lastfmTaste, similarArtists, summary] = await Promise.allSettled([
-                client.scrobbleTaste(),
-                client.scrobbleSimilarArtists(),
-                // Use a broad history window. Recommendations should reflect
-                // the listener's catalogue over time, not one recent track.
-                client.statsSummary(2000),
-            ]);
-            if (lastfmTaste.status === "fulfilled") lastfmSongs = lastfmTaste.value.map(lastfmSong);
-            else toasts.error(lastfmTaste.reason);
-            if (similarArtists.status === "fulfilled") lastfmArtists = similarArtists.value;
-            else toasts.error(similarArtists.reason);
-            if (summary.status === "fulfilled") extendedSummary = summary.value;
-            else toasts.error(summary.reason);
-        } catch (error) {
-            toasts.error(error);
-        }
-        if (request !== recommendationRequest) return;
+        recommendationsUnavailable = false;
 
-        const history = (extendedSummary?.history ?? statsState.summary?.history ?? []).map(toSong);
-        const frequent = (extendedSummary?.topSongs ?? statsState.summary?.topSongs ?? []).map(toSong);
+        const history = (statsState.summary?.history ?? []).map(toSong);
+        const frequent = (statsState.summary?.topSongs ?? []).map(toSong);
         const saved = [...libraryState.tracks.values()];
-        heardSongs = [...history, ...frequent, ...lastfmSongs, ...saved, ...(playerState.currentTrack ? [playerState.currentTrack] : [])];
-        const usingLastfm = lastfmSongs.length > 0;
-        // Mix weighted favourites/top plays, broad recent history, imported
-        // Last.fm taste, and the saved library. Last.fm is an extra signal,
-        // never a replacement for Zeta's own listening history.
-        const tasteProfile = [...frequent, ...history, ...lastfmSongs, ...saved];
-        const seeds = selectTasteSeeds(tasteProfile, 12);
-        recommendationSource = usingLastfm ? "your listening history and Last.fm taste" : "your listening history";
-        if (!seeds.length) {
-            recommendations = [];
+        const favourites = libraryState.favourites?.tracks ?? [];
+        const fromFavourites = mixSource === "favourites" && favourites.length > 0;
+        const recent = [...history.slice(0, 12), ...frequent.slice(0, 4)];
+        const taste = fromFavourites ? favourites : recent.length ? recent : saved;
+        const heard = [...history, ...frequent, ...saved, ...(playerState.currentTrack ? [playerState.currentTrack] : [])];
+        const seeds = selectTasteSeeds(taste, 3);
+        if (mixSource === "downloads") {
+            recommendationSource = "your downloads";
+            recommendationsLoading = true;
+            try {
+                const files = await client.musicOfflineTracks();
+                if (request !== recommendationRequest) return;
+                const lists = (seeds.length ? seeds : [undefined]).map((seed) => offlineRadioTracks(seed, files, libraryState.playlists));
+                const ranked = rankRecommendationLists(lists);
+                const recentIds = new Set(history.slice(0, 12).map((song) => song.id));
+                recommendations = [...ranked.filter((song) => !recentIds.has(song.id)), ...ranked.filter((song) => recentIds.has(song.id))].slice(0, 20);
+            } catch {
+                if (request === recommendationRequest) recommendationsUnavailable = true;
+            } finally {
+                if (request === recommendationRequest) recommendationsLoading = false;
+            }
+            return;
+        }
+        if (!seeds.length) { recommendationsLoading = false; return; }
+        recommendationSource = seeds.map((song) => song.artists[0]?.name || song.title).join(", ");
+
+        const key = [mixSource, ...seeds.map(({ id }) => id)].join('|');
+        if (!refresh && homeCache?.key === key && Date.now() - homeCache.at < 15 * 60_000) {
             recommendationsLoading = false;
-            recommendationSource = "";
+            recommendations = homeCache.songs;
+            similarArtists = homeCache.similar;
+            discoveryArtists = homeCache.discover;
+            if (!similarArtists.length && discoveryArtists.length) artistTab = "discover";
             return;
         }
 
-        const listenedArtists = new Set(heardSongs.flatMap((song) => song.artists.map((artist) => artist.name.toLowerCase())));
-        const artistSeeds = selectTasteSeeds(tasteProfile, 12)
-            .map((song) => song.artists[0]?.name)
-            .filter((name): name is string => !!name);
-        const similarResults = await Promise.allSettled(artistSeeds.map((name) => client.musicArtist(name)));
-        const localSimilarNames = similarResults.flatMap((result) =>
-            result.status === "fulfilled" ? result.value.similarArtists.map((artist) => artist.name) : [],
-        );
-        const similarArtistNames = [...new Set([...lastfmArtists, ...localSimilarNames])]
-            .filter((name) => !listenedArtists.has(name.toLowerCase()));
+        recommendationsLoading = true;
+        const artistKey = (name: string) => name.trim().toLowerCase();
+        const listened = new Set(heard.flatMap((song) => song.artists.map((artist) => artistKey(artist.name))));
+        const omit = [...new Set(heard.map(({ id }) => id))].slice(0, 200);
+        const radioLists: Song[][] = seeds.map(() => []);
+        let related: Artist[] = [];
+        let discovered: Artist[] = [];
 
-        const artistResults = await Promise.allSettled(similarArtistNames.slice(0, 8).map((name) => client.musicArtist(name)));
-        if (request !== recommendationRequest) return;
-        const artistDetails = artistResults.flatMap((result) => result.status === "fulfilled" ? [result.value] : []);
-        similarArtists = artistDetails
-            .filter((artist) => !listenedArtists.has(artist.name.toLowerCase()))
-            .filter((artist, i, all) => all.findIndex((other) => other.name.toLowerCase() === artist.name.toLowerCase()) === i)
-            .slice(0, 8);
-
-        const knownIds = [...new Set(heardSongs.map((song) => song.id))];
-        const radioResults = await Promise.allSettled(
-            seeds.map((seed) => client.musicRadio(slimSong($state.snapshot(seed) as Song), knownIds)),
-        );
-        if (request === recommendationRequest) {
-            const radioSongs = radioResults.flatMap((result) => result.status === "fulfilled" ? result.value : []);
-            const relatedNames = new Set(similarArtists.map((artist) => artist.name.toLowerCase()));
-            const discoveryNames = [...new Set(radioSongs.flatMap((song) =>
-                splitArtistCredits(song.artists).map((credit) => credit.name),
-            ))].filter((name) => name && !listenedArtists.has(name.toLowerCase()) && !relatedNames.has(name.toLowerCase()));
-            const discoveryResults = await Promise.allSettled(discoveryNames.slice(0, 8).map((name) => client.musicArtist(name)));
-            if (request !== recommendationRequest) return;
-            discoveryArtists = discoveryResults.flatMap((result) => result.status === "fulfilled" ? [result.value] : [])
-                .filter((artist) => !listenedArtists.has(artist.name.toLowerCase()) && !relatedNames.has(artist.name.toLowerCase()))
-                .filter((artist, i, all) => all.findIndex((other) => other.name.toLowerCase() === artist.name.toLowerCase()) === i)
-                .slice(0, 8);
-            if (!similarArtists.length && discoveryArtists.length) artistTab = "discover";
-            const artistSongs = [...similarArtists, ...discoveryArtists]
-                .flatMap((artist) => artistDetails.find((detail) => detail.name === artist.name)?.topSongs
-                    ?? discoveryResults.flatMap((result) => result.status === "fulfilled" && result.value.name === artist.name ? result.value.topSongs : []));
-            const unseen = filterPlaylistRecommendations([...artistSongs, ...radioSongs], heardSongs, 100);
-            recommendations = filterRecommendationsByArtist(unseen, 20);
-            recommendationsLoading = false;
-            const failure = artistResults.find((result) => result.status === "rejected")
-                ?? radioResults.find((result) => result.status === "rejected")
-                ?? discoveryResults.find((result) => result.status === "rejected");
-            if (failure?.status === "rejected") toasts.error(failure.reason);
+        function distinct(artists: Artist[], excluded: Set<string>) {
+            const unique = new Set(excluded);
+            return artists.filter(({ name }) => {
+                const key = artistKey(name);
+                if (!key || unique.has(key)) return false;
+                unique.add(key);
+                return true;
+            }).slice(0, 8);
         }
+
+        function publish() {
+            if (request !== recommendationRequest) return;
+            const radio = rankRecommendationLists(radioLists);
+            const songs = filterRecommendationsByArtist(filterPlaylistRecommendations(radio, heard, 100), 20);
+            if (songs.length) recommendations = songs;
+            similarArtists = related;
+            const excluded = new Set([...listened, ...related.map(({ name }) => artistKey(name))]);
+            const credits = radio.flatMap((song) => splitArtistCredits(song.artists).map(({ name }) =>
+                song.artists.find((artist) => artistKey(artist.name) === artistKey(name)) ?? { name, thumbnails: [] }));
+            discovered = distinct(credits, excluded);
+            discoveryArtists = discovered;
+            if (!related.length && discovered.length) artistTab = "discover";
+            else if (!discovered.length && related.length) artistTab = "similar";
+        }
+
+        // Radio cards render as soon as any seed returns. Artist chips already
+        // include names and thumbnails, so don't fetch a profile for each one.
+        const radios = seeds.map(async (seed, index) => {
+            const tracks = await client.musicRadio(slimSong($state.snapshot(seed) as Song), omit);
+            radioLists[index] = tracks.slice(0, 20);
+            publish();
+        });
+        const name = seeds[0].artists[0]?.name;
+        const artists = name ? client.musicArtist(name).then((details) => {
+            related = distinct(details.similarArtists, listened);
+            publish();
+        }) : Promise.resolve();
+        const settled = await Promise.allSettled([...radios, artists]);
+        if (request !== recommendationRequest) return;
+        recommendationsLoading = false;
+        recommendationsUnavailable = settled.some((result) => result.status === "rejected");
+        const songs = filterRecommendationsByArtist(filterPlaylistRecommendations(rankRecommendationLists(radioLists), heard, 100), 20);
+        if (songs.length || related.length || discovered.length) homeCache = { at: Date.now(), key, songs, similar: related, discover: discovered };
     }
 
     $effect(() => {
-        if (!statsState.loading && !recommendationStarted) {
+        if (!statsState.loading && !libraryState.loading && !recommendationStarted) {
             recommendationStarted = true;
-            void loadRecommendations();
+            untrack(() => void loadRecommendations());
         }
     });
 
     // The hero: what's playing, else the last thing you played.
-    const hero = $derived(playerState.currentTrack ?? recent[0] ?? null);
+    const hero = $derived((isLiveRadio(playerState.currentTrack?.id) ? null : playerState.currentTrack) ?? recent[0] ?? null);
     const heroLive = $derived(!!playerState.currentTrack && hero?.id === playerState.currentTrack.id);
     const heroLyric = $derived(heroLive && lyricsState.active >= 0 ? lyricsState.lines[lyricsState.active]?.text : null);
 
@@ -255,21 +308,28 @@
 
 <div class="page">
     <section class="hero island" class:has-track={!!hero}>
-        <div class="hero-text">
-            <span class="kicker"><Icon name={greetingIcon} /> {greeting}</span>
-            {#if hero}
-                <h1 class="page-title">{heroLive ? "Now playing" : "Pick up where you left off"}</h1>
-                <div class="now">
-                    <span class="now-title ellipsis">{hero.title}</span>
-                    <span class="now-artist ellipsis">
-                        <ArtistLinks artists={hero.artists} album={hero.album} showAlbum providerHint={hero.id.startsWith("js:") ? "js" : "yt"} />
-                    </span>
-                </div>
-                {#if heroLyric}
-                    {#key heroLyric}<p class="lyric"><Icon name="mic-vocal" /><span>{heroLyric}</span></p>{/key}
+        <div class="hero-details">
+            <div class="hero-text">
+                <span class="kicker"><Icon name={greetingIcon} /> {greeting}</span>
+                {#if hero}
+                    <h1 class="page-title">{heroLive ? "Now playing" : "Pick up where you left off"}</h1>
+                    <div class="now">
+                        <span class="now-title ellipsis" title={hero.title}>{hero.title}</span>
+                        <span class="now-artist ellipsis">
+                            <ArtistLinks artists={hero.artists} album={hero.album} showAlbum providerHint={hero.id.startsWith("js:") ? "js" : "yt"} />
+                        </span>
+                    </div>
+                    {#if heroLyric}
+                        {#key heroLyric}<p class="lyric"><Icon name="mic-vocal" /><span>{heroLyric}</span></p>{/key}
+                    {/if}
+                {:else}
+                    <h1 class="page-title">What are we listening to?</h1>
+                    <p class="muted intro">Search YouTube Music or JioSaavn. Save a song to a playlist and it's yours: stored in your own folder, playable anywhere.</p>
                 {/if}
-                <div class="hero-actions">
-                    <button class="play-btn" aria-label="Play" onclick={heroPlay}>
+            </div>
+            <div class="hero-actions">
+                {#if hero}
+                    <button class="play-btn" aria-label={heroLive && !playerState.paused ? "Pause" : "Play"} onclick={heroPlay}>
                         <Icon name={heroLive && !playerState.paused ? "pause" : "play"} />
                     </button>
                     {#if heroLive}
@@ -277,25 +337,46 @@
                         <button class="btn" onclick={() => ui.openNowPlaying("visualizer")}><Icon name="audio-waveform" /> Visualize</button>
                     {/if}
                     <button class="btn" onclick={() => radioFrom(hero)}><Icon name="radio" /> Radio</button>
-                </div>
-            {:else}
-                <h1 class="page-title">What are we listening to?</h1>
-                <p class="muted intro">Search YouTube Music or JioSaavn. Save a song to a playlist and it's yours: stored in your own folder, playable anywhere.</p>
-                <div class="hero-actions">
+                {:else}
                     <a class="btn btn-primary" href="/music/search"><Icon name="search" /> Start searching</a>
-                </div>
-            {/if}
+                {/if}
+            </div>
         </div>
         {#if hero}
-            <!-- svelte-ignore a11y_click_events_have_key_events -->
-            <div class="hero-art" role="button" tabindex="0" use:tilt={{ max: 12 }} onclick={() => (heroLive ? ui.openNowPlaying() : playTrack(hero))}>
+            <button type="button" class="hero-art" aria-label={heroLive ? "Open now playing" : `Play ${hero.title}`} use:tilt={{ max: 12 }} onclick={() => (heroLive ? ui.openNowPlaying() : playTrack(hero))}>
                 {#key hero.id}
-                    <Cover thumbnails={hero.thumbnails} title={hero.title} size="100%" radius="26px" />
+                    <Cover thumbnails={hero.thumbnails} title={hero.title} size="100%" radius="var(--hero-art-radius, 26px)" />
                 {/key}
                 <div class="hero-shine"></div>
-            </div>
+            </button>
         {/if}
     </section>
+
+    {#if anniversaryTracks.length && anniversaryDate}
+        <section class="section">
+            <div class="section-head">
+                <div>
+                    <h2 class="section-title">On this day last year</h2>
+                    <span class="section-sub">{anniversaryDate.toLocaleDateString(undefined, { month: 'long', day: 'numeric', year: 'numeric' })}</span>
+                </div>
+                <button class="btn" onclick={() => playPlaylist({
+                    id: `anniversary:${anniversaryDate?.getTime()}`, name: 'On this day last year',
+                    tracks: anniversaryTracks, createdAt: anniversaryDate!.getTime(), isProtected: true,
+                }, 0)}><Icon name="play" /> Replay</button>
+            </div>
+            <div class="shelf">
+                {#each anniversaryTracks as song, i (song.id)}
+                    <MediaCard
+                        title={song.title} artists={song.artists} thumbnails={song.thumbnails} index={i}
+                        playing={playerState.currentTrack?.id === song.id} paused={playerState.paused}
+                        onclick={() => playTrack(song)}
+                        onplay={() => (playerState.currentTrack?.id === song.id ? togglePlay() : playTrack(song))}
+                        oncontextmenu={(e) => ui.openMenu(e, trackMenu(song))}
+                    />
+                {/each}
+            </div>
+        </section>
+    {/if}
 
     {#if recommendationSource}
         <section class="section discovery">
@@ -304,10 +385,22 @@
                     <h2 class="section-title">Recommended for you</h2>
                     <span class="section-sub">Inspired by {recommendationSource}</span>
                 </div>
-                <button class="icon-btn discovery-refresh" aria-label="Refresh recommendations" title="Refresh recommendations"
-                    disabled={recommendationsLoading} onclick={() => loadRecommendations()}>
-                    <Icon name="refresh-cw" />
-                </button>
+                <div class="mix-actions">
+                    {#if hasFavourites || hasDownloads || mixSource !== "recent"}
+                        <button class="btn mix-source" aria-label="Choose recommendation source" onclick={(event) => ui.openMenuAt(event.currentTarget, [
+                            { label: "Recent listening", checked: mixSource === "recent", action: () => changeMix("recent") },
+                            { label: "Favourites", disabled: !hasFavourites, checked: mixSource === "favourites", action: () => changeMix("favourites") },
+                            { label: "Downloads", disabled: !hasDownloads, checked: mixSource === "downloads", action: () => changeMix("downloads") },
+                        ])}>{mixSource === "downloads" ? "Downloads" : mixSource === "favourites" ? "Favourites" : "Recent listening"} <Icon name="chevron-down" /></button>
+                    {/if}
+                    {#if recommendations.length}
+                        <button class="btn" onclick={playMix}><Icon name="play" /> Play mix</button>
+                    {/if}
+                    <button class="icon-btn discovery-refresh" aria-label="Refresh recommendations" title="Refresh recommendations"
+                        disabled={recommendationsLoading} onclick={() => loadRecommendations(true)}>
+                        <Icon name="refresh-cw" />
+                    </button>
+                </div>
             </div>
             {#if recommendationsLoading && !recommendations.length}
                 <div class="shelf">
@@ -338,7 +431,9 @@
                     {/if}
                 </div>
             {:else}
-                <p class="discovery-empty">Keep listening and we’ll find your next favorite.</p>
+                <p class="discovery-empty">{recommendationsUnavailable
+                    ? "Recommendations are temporarily unavailable."
+                    : "Keep listening and we’ll find your next favorite."}</p>
             {/if}
         </section>
     {/if}
@@ -522,6 +617,7 @@
             </div>
         </section>
     {/if}
+
 </div>
 
 <style>
@@ -555,6 +651,10 @@
         background: radial-gradient(closest-side, color-mix(in srgb, var(--accent) 22%, transparent), transparent);
         pointer-events: none;
     }
+    :global(.world.desktop) .page {
+        container: music-home / inline-size;
+    }
+    .hero-details,
     .hero-text {
         position: relative;
         display: flex;
@@ -562,6 +662,9 @@
         align-items: flex-start;
         gap: 14px;
         min-width: 0;
+    }
+    .hero-text {
+        align-self: stretch;
     }
     .now {
         display: flex;
@@ -630,7 +733,7 @@
         position: relative;
         aspect-ratio: 1;
         width: 100%;
-        border-radius: 26px;
+        border-radius: var(--hero-art-radius, 26px);
         cursor: pointer;
         transform: perspective(900px) rotateX(var(--rx)) rotateY(var(--ry));
         transition: transform 0.2s linear;
@@ -646,8 +749,11 @@
         pointer-events: none;
     }
 
+    .mix-actions { display:flex; align-items:center; flex-wrap:wrap; gap:5px; }
+    .mix-actions .btn { min-height:29px; padding:4px 10px; font-size:12px; }
+    .mix-actions :global(svg) { width:14px; height:14px; }
     .discovery-head {
-        align-items: center;
+        flex-wrap:wrap;        align-items: center;
     }
     .discovery-copy {
         display: flex;
@@ -745,52 +851,123 @@
             max-width: 240px;
         }
     }
+    @container music-home (max-width: 860px) {
+        .hero {
+            gap: clamp(16px, 3cqi, 26px);
+            padding: clamp(18px, 3.5cqi, 30px);
+        }
+        .hero.has-track {
+            --hero-art-radius: clamp(14px, 2.5cqi, 20px);
+            grid-template-columns: minmax(0, 1fr) clamp(112px, 23cqi, 175px);
+        }
+        .hero-text,
+        .hero-details {
+            gap: 9px;
+        }
+        .hero.has-track .hero-text .page-title {
+            color: var(--text-2);
+            font-size: clamp(16px, 2.4cqi, 20px);
+            letter-spacing: -0.02em;
+            line-height: 1.15;
+        }
+        .now {
+            gap: 4px;
+            margin-top: 0;
+        }
+        .now-title {
+            display: -webkit-box;
+            -webkit-box-orient: vertical;
+            -webkit-line-clamp: 2;
+            line-clamp: 2;
+            white-space: normal;
+            overflow-wrap: anywhere;
+            font-size: clamp(26px, 4.8cqi, 38px);
+            line-height: 1.08;
+        }
+        .now-artist {
+            font-size: clamp(14px, 2.1cqi, 16px);
+        }
+        .lyric {
+            max-width: 100%;
+            font-size: 15px;
+        }
+        .lyric span {
+            overflow: hidden;
+            white-space: nowrap;
+            text-overflow: ellipsis;
+        }
+        .hero-actions {
+            gap: 8px;
+            margin-top: 2px;
+        }
+        .hero-actions .btn {
+            padding-inline: 12px;
+        }
+        .hero-actions .play-btn {
+            width: 44px;
+            height: 44px;
+        }
+    }
+    @container music-home (max-width: 620px) {
+        .has-track .hero-details {
+            display: contents;
+        }
+        .has-track .hero-art {
+            grid-area: 1 / 2;
+        }
+        .has-track .hero-actions {
+            position: relative;
+            grid-column: 1 / -1;
+            margin-top: 0;
+        }
+    }
     @media (max-width: 600px) {
-        :global([data-os="android"]) .hero {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero {
             gap: 20px;
             padding: 26px 22px 24px;
             margin-top: 4px;
             border-radius: 26px;
         }
-        :global([data-os="android"]) .hero-text {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero-details,
+        :global(:is([data-os="android"], [data-os="ios"])) .hero-text {
             gap: 12px;
         }
-        :global([data-os="android"]) .hero .page-title {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero .page-title {
             max-width: 12ch;
             font-size: clamp(34px, 9.5vw, 40px);
             line-height: 1;
         }
-        :global([data-os="android"]) .hero .intro {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero .intro {
             max-width: 36ch;
             font-size: 14px;
             line-height: 1.55;
         }
-        :global([data-os="android"]) .hero-actions {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero-actions {
             width: 100%;
             gap: 8px;
             margin-top: 4px;
         }
-        :global([data-os="android"]) .hero-actions .btn {
+        :global(:is([data-os="android"], [data-os="ios"])) .hero-actions .btn {
             justify-content: center;
             min-height: 46px;
             padding-inline: 16px;
             border-radius: 15px;
         }
-        :global([data-os="android"]) .section {
+        :global(:is([data-os="android"], [data-os="ios"])) .section {
             margin-top: 30px;
         }
-        :global([data-os="android"]) .section-head {
+        :global(:is([data-os="android"], [data-os="ios"])) .section-head {
             align-items: flex-end;
             gap: 10px;
             margin-bottom: 8px;
         }
-        :global([data-os="android"]) .section-title {
+        :global(:is([data-os="android"], [data-os="ios"])) .section-title {
             font-size: 20px;
         }
-        :global([data-os="android"]) .section-sub {
+        :global(:is([data-os="android"], [data-os="ios"])) .section-sub {
             font-size: 11.5px;
         }
-        :global([data-os="android"]) .shelf {
+        :global(:is([data-os="android"], [data-os="ios"])) .shelf {
             grid-auto-columns: 150px;
             gap: 14px;
             padding: 12px 18px 20px;

@@ -15,6 +15,7 @@
  * TTL, so the expensive BotGuard handshake only happens occasionally.
  */
 
+import { net } from 'electron';
 import { BotGuardClient } from 'bgutils-js/botguard';
 import { buildURL, parseLooseJSON, getHeaders, USER_AGENT } from 'bgutils-js/utils';
 import { WebPoMinter } from 'bgutils-js/webpo';
@@ -57,8 +58,9 @@ async function createMinter(): Promise<MinterState> {
         { url: 'https://www.youtube.com', referrer: 'https://www.youtube.com/', virtualConsole },
     );
 
+    // Chromium accepts the response headers on YouTube's public homepage.
     const pageHtml = await (
-        await fetch('https://www.youtube.com', {
+        await net.fetch('https://www.youtube.com', {
             headers: { accept: '*/*', 'accept-language': 'en-US,en;q=0.7', 'user-agent': USER_AGENT },
         })
     ).text();

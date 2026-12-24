@@ -55,6 +55,10 @@ export async function openAirPlayPicker(anchor?: { x: number; y: number; width: 
     }
 }
 
+export function canShareAudio(audio?: { data?: Uint8Array; url?: string } | null) {
+    return !!(audio?.data?.byteLength || audio?.url?.startsWith("zeta-media://audio/"));
+}
+
 /** Share the song already playing and start the speaker copy from it. */
 export async function handoffToAirPlay(
     audio: { data?: Uint8Array; mimetype?: string; url?: string },
@@ -65,8 +69,8 @@ export async function handoffToAirPlay(
     if (!airplaySupported()) return;
     airplay.error = null;
     try {
-        const url = audio.url && /^https?:/i.test(audio.url)
-            ? audio.url
+        const url = audio.url?.startsWith("zeta-media://audio/")
+            ? await client.airplayShareStream(audio.url)
             : await client.airplayShare(audio.data ? $state.snapshot(audio.data) : new Uint8Array(), audio.mimetype ?? "audio/mp4");
         await client.airplayLoad(url, position, volume, paused);
     } catch (err) {

@@ -4,7 +4,7 @@
     import { liquidGlass } from "$lib/liquid-glass";
     import { tick } from "svelte";
     import { scale } from "svelte/transition";
-    import { isAndroid } from '$lib/platform';
+    import { isMobile } from '$lib/platform';
 
     let menuEl = $state<HTMLDivElement>();
     let pos = $state({ x: 0, y: 0 });
@@ -67,11 +67,11 @@
                 class:open={!nested && sub?.index === i}
                 disabled={item.disabled}
                 onclick={(event) => {
-                    if (isAndroid && !nested && item.submenu) openSub(i, event);
+                    if (isMobile && !nested && item.submenu) openSub(i, event);
                     else run(item);
                 }}
                 onmouseenter={(e) => {
-                    if (!isAndroid && !nested) {
+                    if (!isMobile && !nested) {
                         if (item.submenu) openSub(i, e);
                         else sub = null;
                     }
@@ -97,14 +97,14 @@
     <div class="catcher" onclick={() => ui.closeMenu()} oncontextmenu={(e) => { e.preventDefault(); ui.closeMenu(); }}></div>
     <div
         class="menu glass"
-        use:liquidGlass={{ enabled: ui.glassOn && !isAndroid, depth: 7, blur: 10 }}
+        use:liquidGlass={{ enabled: ui.glassOn && !isMobile, depth: 7, blur: 10 }}
         bind:this={menuEl}
         style:left="{pos.x}px"
         style:top="{pos.y}px"
         role="menu"
         transition:scale={{ start: 0.94, duration: 140, opacity: 0 }}
     >
-        {#if isAndroid && sub && ui.menu.items[sub.index]?.submenu}
+        {#if isMobile && sub && ui.menu.items[sub.index]?.submenu}
             <button class="item" onclick={() => (sub = null)}><span class="icon"><Icon name="chevron-left" /></span> Back</button>
             <div class="sep"></div>
             {@render items(ui.menu.items[sub.index].submenu!, true)}
@@ -112,7 +112,7 @@
             {@render items(ui.menu.items, false)}
         {/if}
     </div>
-    {#if !isAndroid && sub && ui.menu.items[sub.index]?.submenu}
+    {#if !isMobile && sub && ui.menu.items[sub.index]?.submenu}
         <div
             class="menu glass sub"
             bind:this={subEl}
@@ -189,9 +189,9 @@
         margin: 4px 6px;
         background: var(--border);
     }
-    :global([data-os="android"]) .menu {
+    :global(:is([data-os="android"], [data-os="ios"])) .menu {
         width: min(300px, calc(100vw - 24px));
         background: rgb(14 12 20 / 0.96);
     }
-    :global([data-os="android"]) .item { min-height: 44px; height: auto; padding-block: 10px; }
+    :global(:is([data-os="android"], [data-os="ios"])) .item { min-height: 44px; height: auto; padding-block: 10px; }
 </style>

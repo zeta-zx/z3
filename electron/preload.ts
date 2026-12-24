@@ -7,6 +7,11 @@ exposeEphaptic();
 // and AirPlay helper events originate in the main process, so expose minimal
 // listeners for them.
 contextBridge.exposeInMainWorld('__zeta', {
+	onTrackLink: (callback: () => void) => {
+		const listener = () => callback();
+		ipcRenderer.on('zeta:track-link', listener);
+		return () => ipcRenderer.removeListener('zeta:track-link', listener);
+	},
 	onMediaCommand: (callback: (command: unknown) => void) => {
 		const listener = (_event: unknown, command: unknown) => callback(command);
 		ipcRenderer.on('zeta:media-command', listener);

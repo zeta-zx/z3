@@ -15,6 +15,7 @@
 import type { MessageEvent } from 'electron';
 import { routes } from './routes/music';
 import { coverUrl } from '../src/lib/covers';
+import { managedYtDlp } from './lib/yt-dlp-install';
 
 interface ParentPort {
     on(event: 'message', listener: (event: MessageEvent) => void): void;
@@ -24,6 +25,26 @@ interface ParentPort {
 const port = (process as unknown as { parentPort: ParentPort }).parentPort;
 
 const table = routes as unknown as Record<string, (...args: unknown[]) => Promise<unknown>>;
+// Imports and undo touch playlists, metadata and history as one operation.
+// Let in-flight requests finish before taking or applying their checkpoint.
+const exclusiveRoutes = new Set(['zetaImportBytes', 'zetaImportFrom', 'zetaUndoImport']);
+const inFlight = new Set<Promise<void>>();
+let checkpointBarrier = Promise.resolve();
+
+function runRoute(name: string, fn: typeof table[string], args: unknown[]) {
+    const exclusive = exclusiveRoutes.has(name);
+    const ready = exclusive ? Promise.all(inFlight) : checkpointBarrier;
+    const result = ready.then(() => fn(...args));
+    const settled = result.then(() => {}, () => {});
+    if (exclusive) checkpointBarrier = settled;
+    inFlight.add(settled);
+    void settled.then(() => inFlight.delete(settled));
+    return result;
+}
+
+// Updating yt-dlp downloads a large file. At launch it competes with the first
+// song and can stall it, so wait. A track that needs yt-dlp sooner installs it.
+setTimeout(() => void managedYtDlp(), 2 * 60_000);
 
 /**
  * Replace byte views that are windows onto a larger buffer with standalone
@@ -99,7 +120,7 @@ port.on('message', async (event) => {
         const fn = table[name];
         if (typeof fn !== 'function') throw new Error(`Unknown backend route: ${name}`);
         const started = performance.now();
-        const raw = await fn(...args);
+        const raw = await runRoute(name, fn, args);
         // The cover route is the one place bytes are meant to leave.
         const result = detachViews(name === 'musicCover' ? raw : externalizeCovers(raw));
         const worked = performance.now();

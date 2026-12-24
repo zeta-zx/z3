@@ -8,12 +8,14 @@
     import ArtistLinks from "$lib/components/ArtistLinks.svelte";
     import { client } from "$lib/ephaptic";
     import { searchState } from "$lib/state/search.svelte";
-    import { playerState, playTrack, playPlaylist, togglePlay, addToQueue } from "$lib/state/player.svelte";
+    import { playerState, preparePlayback, playTrack, playPlaylist, togglePlay, addToQueue } from "$lib/state/player.svelte";
     import { ui } from "$lib/state/ui.svelte";
     import { trackMenu, radioFrom, openArtist, openCollection, playCollection, collectionMenu } from "$lib/actions";
     import { toasts } from "$lib/state/toast.svelte";
     import { libraryState } from "$lib/state/library.svelte";
     import { settingsState } from "$lib/state/settings.svelte";
+    import { isAndroid, isMobile } from "$lib/platform";
+    import { mobileYoutube } from "$lib/android/youtube-network";
     import { tilt } from "$lib/tilt";
     import type { Playlist } from "$lib/schema";
 
@@ -63,6 +65,13 @@
     }
     const topPlaying = $derived(!!top && playerState.currentTrack?.id === playbackTrack(top).id);
 
+    $effect(() => {
+        const selection = top && playbackTrack(top);
+        if (!selection || searchState.loading || selection.id === playerState.currentTrack?.id) return;
+        const timer = setTimeout(() => preparePlayback(selection), 240);
+        return () => clearTimeout(timer);
+    });
+
     // "Play all" plays through the results as a context.
     const resultsContext = $derived<Playlist>({
         id: `search:${searchState.lastQuery}`,
@@ -73,26 +82,34 @@
     });
 
     function watchVideo(song: (typeof searchState.videos)[number]) {
-        playTrack(playbackTrack(song));
+        const track = playbackTrack(song);
+        ui.videoSearchPick = { trackId: track.id, video: song, results: searchState.videos };
+        playTrack(track);
         ui.openNowPlaying("video");
     }
 </script>
 
 <div class="page">
-    {#if searchState.offline}
-        <div class="error island offline-note">
-            <Icon name={searchState.error ? "cloud-off" : "wifi-off"} />
-            <span>
-                {searchState.error ? `Search failed (${searchState.error}).` : "You're offline."}
-                Showing songs saved on this device.
-            </span>
-            <button class="btn btn-ghost" onclick={() => searchState.run()}>Retry</button>
-        </div>
-    {:else if searchState.error}
-        <div class="error island">
-            <Icon name="circle-alert" />
-            <span>{searchState.error}</span>
-            <button class="btn btn-ghost" onclick={() => searchState.run()}>Retry</button>
+    {#if searchState.offline || searchState.error}
+        <div class="error island" class:offline-note={searchState.offline}>
+            {#if searchState.offline}
+                <Icon name={searchState.error ? "cloud-off" : "wifi-off"} />
+                <span>
+                    {searchState.error ? `Search failed (${searchState.error}).` : "You're offline."}
+                    Showing songs saved on this device.
+                </span>
+            {:else}
+                <Icon name="circle-alert" />
+                <span>{searchState.error}</span>
+            {/if}
+            <button class="btn btn-ghost" onclick={() => { mobileYoutube.reset(); void searchState.run(); }}>Retry</button>
+            {#if isMobile}
+                <button class="btn" onclick={() => {
+                    searchState.provider = searchState.provider === "yt" ? "js" : "yt";
+                    search(searchState.lastQuery);
+                }}>Try {searchState.provider === "yt" ? "JioSaavn" : "YouTube Music"}</button>
+                {#if isAndroid}<a class="btn" href="/music/settings">Network settings</a>{/if}
+            {/if}
         </div>
     {/if}
 
@@ -110,26 +127,6 @@
             {/if}
             <h1 class="page-title">“{searchState.lastQuery}”</h1>
         </header>
-
-        {#if artists.length}
-            <section class="section artists-strip">
-                <div class="section-head">
-                    <h2 class="section-title">Artists</h2>
-                </div>
-                <div class="shelf artists-shelf">
-                    {#each artists as artist, i ((artist.id ?? artist.name) + ":" + i)}
-                        <MediaCard
-                            round
-                            title={artist.name}
-                            subtitle={artist.subtitle ?? "Artist"}
-                            thumbnails={artist.thumbnails}
-                            index={i}
-                            onclick={() => openArtist(artist, searchState.provider)}
-                        />
-                    {/each}
-                </div>
-            </section>
-        {/if}
 
         {#if results.length && top}
         <div class="results-grid" class:stale={searchState.loading}>
@@ -222,6 +219,26 @@
             </section>
         {/if}
 
+        {#if artists.length}
+            <section class="section artists-strip">
+                <div class="section-head">
+                    <h2 class="section-title">Artists</h2>
+                </div>
+                <div class="shelf artists-shelf">
+                    {#each artists as artist, i ((artist.id ?? artist.name) + ":" + i)}
+                        <MediaCard
+                            round
+                            title={artist.name}
+                            subtitle={artist.subtitle ?? "Artist"}
+                            thumbnails={artist.thumbnails}
+                            index={i}
+                            onclick={() => openArtist(artist, searchState.provider)}
+                        />
+                    {/each}
+                </div>
+            </section>
+        {/if}
+
         {#if albums.length}
             <section class="section">
                 <div class="section-head">
@@ -277,7 +294,7 @@
             <h3>No saved songs match “{searchState.lastQuery}”</h3>
             <p>Download songs while you're online to search them offline.</p>
         </div>
-    {:else}
+    {:else if !searchState.error}
         <header class="results-head">
             <span class="kicker"><Icon name="compass" /> Discover</span>
             <h1 class="page-title">Find your sound</h1>
@@ -335,6 +352,7 @@
     }
     .error {
         display: flex;
+        flex-wrap: wrap;
         align-items: center;
         gap: 10px;
         padding: 10px 10px 10px 18px;
@@ -342,7 +360,8 @@
         color: var(--danger);
     }
     .error span {
-        flex: 1;
+        flex: 1 1 180px;
+        overflow-wrap: anywhere;
         color: var(--text);
     }
     /* Not a failure: saved songs are still useful, so no danger colour. */
@@ -529,34 +548,38 @@
         }
     }
     @media (max-width: 600px) {
-        :global([data-os="android"]) .results-head {
-            margin: 4px 0 20px;
+        :global(:is([data-os="android"], [data-os="ios"])) .results-head {
+            gap:5px; margin:0 0 10px; padding:8px 3px 3px;
         }
-        :global([data-os="android"]) .results-head .page-title {
-            font-size: clamp(32px, 9vw, 40px);
+        :global(:is([data-os="android"], [data-os="ios"])) .results-head .page-title {
+            font-size:clamp(22px, 6.5vw, 30px); margin:0;
         }
-        :global([data-os="android"]) .results-grid {
+        :global(:is([data-os="android"], [data-os="ios"])) .results-grid {
             gap: 14px;
         }
-        :global([data-os="android"]) .top {
-            gap: 7px;
-            padding: 14px;
+        :global(:is([data-os="android"], [data-os="ios"])) .top {
+            display:grid;
+            grid-template-columns:clamp(88px,25vw,126px) minmax(0,1fr);
+            grid-template-areas:"art tag" "art title" "art artist" "art actions";
+            align-items:center;
+            gap:3px 13px;
+            padding:12px;
             border-radius: 22px;
         }
-        :global([data-os="android"]) .top-art {
-            width: min(58vw, 210px);
-            margin: 0 auto 6px;
+        :global(:is([data-os="android"], [data-os="ios"])) .top-art {
+            grid-area:art; width:100%; margin:0;
             border-radius: 18px;
         }
-        :global([data-os="android"]) .top-title {
-            font-size: 23px;
+        :global(:is([data-os="android"], [data-os="ios"])) .top .kicker { grid-area:tag; font-size:10px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top > p { grid-area:artist; font-size:12px; margin:0; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top-actions { grid-area:actions; margin:3px 0 0; gap:7px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top-actions .play-btn { width:34px; height:34px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top-actions .btn { height:34px; min-height:34px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top-title {
+            grid-area:title; font-size:20px; margin:0;
         }
-        :global([data-os="android"]) .list-actions {
-            position: sticky;
-            top: 146px;
-            z-index: 3;
-            padding: 7px 0;
-            background: linear-gradient(var(--bg) 70%, transparent);
+        :global(:is([data-os="android"], [data-os="ios"])) .list-actions {
+            position:static; padding:4px 0;
         }
     }
 </style>

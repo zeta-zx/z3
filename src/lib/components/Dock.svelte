@@ -3,8 +3,8 @@
      * The floating navigation island. On the search route it morphs into the
      * search bar itself; "Library" opens a quick playlist popover.
      */
-    import { client } from "$lib/ephaptic";
     import Icon from "$lib/components/Icon.svelte";
+    import GlassMaterial from "./GlassMaterial.svelte";
     import Cover from "$lib/components/Cover.svelte";
     import EqBars from "$lib/components/EqBars.svelte";
     import { createPlaylistWith, openArtist, openCollection } from "$lib/actions";
@@ -12,14 +12,16 @@
     import { goto } from "$app/navigation";
     import { libraryState, FAVOURITES_ID } from "$lib/state/library.svelte";
     import { playerState, playTrack } from "$lib/state/player.svelte";
-    import { searchState } from "$lib/state/search.svelte";
+    import { searchSongs, searchState, searchSuggestions } from "$lib/state/search.svelte";
     import { ui } from "$lib/state/ui.svelte";
     import { liquidGlass } from "$lib/liquid-glass";
     import { debounce } from "$lib/utils";
-    import type { Artist, CollectionSummary, SearchExtras, Song } from "$lib/schema";
+    import type { Artist, CollectionSummary, Song } from "$lib/schema";
     import { fly } from "svelte/transition";
     import { tick } from "svelte";
-    import { isAndroid } from '$lib/platform';
+    import { isMobile } from '$lib/platform';
+
+    let { inset = false }: { inset?: boolean } = $props();
 
     const path = $derived(page.url.pathname);
     const onSearch = $derived(path.startsWith("/music/search"));
@@ -37,6 +39,7 @@
     let highlighted = $state(-1);
     let suggestionRequest = 0;
     let libraryOpen = $state(false);
+    let providerOpen = $state(false);
     let providerPicker = $state<HTMLDetailsElement>();
     let libraryTimer: ReturnType<typeof setTimeout>;
     const providers = [
@@ -56,11 +59,11 @@
     const otherQuickItems = $derived(quickItems.filter((item) => item !== exactSong));
 
     $effect(() => {
-        if (onSearch) tick().then(() => !searchState.results.length && input?.focus());
+        if (onSearch && !page.url.searchParams.has("q")) void tick().then(() => input?.focus());
     });
 
     const fetchSuggestions = debounce((q: string, provider: typeof searchState.provider, request: number) => {
-        if (!q.trim()) {
+        if (q.trim().length < 2 || !showSuggestions) {
             suggestions = [];
             quickItems = [];
             suggestionsLoading = false;
@@ -68,40 +71,21 @@
         }
         suggestionsLoading = true;
         const isCurrent = () => request === suggestionRequest && q === searchState.query && provider === searchState.provider;
-        let songs: Song[] = [];
-        let extras: SearchExtras = { artists: [], albums: [], playlists: [] };
-        let pending = 3;
+        let pending = provider === "yt" ? 2 : 1;
         const finishRequest = () => {
             if (isCurrent() && --pending === 0) suggestionsLoading = false;
         };
-        const updateQuickItems = () => {
-            if (!isCurrent()) return;
-            quickItems = [
-                ...songs.slice(0, 4).map((value) => ({ kind: "song" as const, value })),
-                ...extras.artists.slice(0, 2).map((value) => ({ kind: "artist" as const, value })),
-                ...extras.albums.slice(0, 2).map((value) => ({ kind: "collection" as const, value })),
-                ...extras.playlists.slice(0, 2).map((value) => ({ kind: "collection" as const, value })),
-            ];
-        };
-
-        void client.musicSearchSuggestions(q).then((results) => {
+        if (provider === "yt") void searchSuggestions(q).then((results) => {
             if (isCurrent()) suggestions = results.slice(0, 5);
         }).catch((error) => {
             if (isCurrent()) console.warn("[search] Text suggestions failed:", error);
         }).finally(finishRequest);
-        void client.musicSearch(q, provider).then((results) => {
-            songs = results;
-            updateQuickItems();
+        void searchSongs(q, provider).then((results) => {
+            if (isCurrent()) quickItems = results.slice(0, 4).map((value) => ({ kind: "song", value }));
         }).catch((error) => {
             if (isCurrent()) console.warn("[search] Song suggestions failed:", error);
         }).finally(finishRequest);
-        void client.musicSearchExtras(q, provider).then((results) => {
-            extras = results;
-            updateQuickItems();
-        }).catch((error) => {
-            if (isCurrent()) console.warn("[search] Artist and album suggestions failed:", error);
-        }).finally(finishRequest);
-    }, 320);
+    }, 240);
 
     function selectQuickItem(item: QuickItem) {
         showSuggestions = false;
@@ -150,7 +134,7 @@
     }
 
     function openLibrary() {
-        if (isAndroid) return;
+        if (isMobile || inset) return;
         clearTimeout(libraryTimer);
         libraryOpen = true;
     }
@@ -181,8 +165,8 @@
 
 <svelte:window onclick={closeProviderPicker} onkeydown={handleProviderEscape} />
 
-<div class="dock-wrap">
-    <nav class="dock" class:searching={onSearch} use:liquidGlass={{ enabled: ui.glassOn, depth: 10, blur: 9 }}>
+<div class="dock-wrap" class:inset>
+    <nav class="dock" class:searching={onSearch} use:liquidGlass={{ enabled: ui.glassOn && !inset, depth: 10, blur: 9 }}>
         <a
             class="mark"
             class:home-active={isActive("/music")}
@@ -198,7 +182,7 @@
         </div>
 
         <div class="items">
-            {#if isAndroid}
+            {#if isMobile}
                 <a
                     href="/music"
                     class="item"
@@ -251,12 +235,13 @@
                         <Icon name="x" />
                     </button>
                 {/if}
-                <details class="provider-picker" bind:this={providerPicker}>
+                <details class="provider-picker" bind:open={providerOpen} bind:this={providerPicker}>
                     <summary aria-label={`Search source: ${selectedProvider.label}`} aria-haspopup="listbox">
                         <span>{selectedProvider.label}</span>
                         <Icon name="chevron-down" />
                     </summary>
                     <div class="provider-menu" role="listbox" aria-label="Search source">
+                        {#if providerOpen && ui.glassOn}<GlassMaterial enabled radius={11} />{/if}
                         {#each providers as provider}
                             <button
                                 type="button"
@@ -382,6 +367,21 @@
 {/snippet}
 
 <style>
+    .inset.dock-wrap { position:relative; inset:auto; translate:none; width:100%; max-width:none; align-items:stretch; }
+    .inset .dock { width:100%; padding:0; gap:7px; height:var(--workspace-bar-h); border:0; border-radius:0; box-shadow:none; background:transparent; backdrop-filter:none; animation:none; }
+    .inset .mark, .inset .lib, .inset .items > .item, .inset .tail { display:none; }
+    .inset .items { flex:1; min-width:0; }
+    .inset .arrows { border:0; padding:0; -webkit-app-region:no-drag; }
+    .inset .arrows button { width:26px; height:28px; }
+    .inset .search { width:100%; height:26px; padding-left:10px; border-radius:7px; background:rgb(255 255 255 / .055); box-shadow:inset 0 0 0 1px var(--border); -webkit-app-region:no-drag; transition:background .16s, box-shadow .16s; }
+    .inset .search > :global(svg) { width:14px; height:14px; color:var(--text-3); }
+    .inset .search input { font-size:13px; font-weight:500; }
+    .inset .provider-picker summary { height:20px; min-height:20px; border-radius:4px; background:transparent; }
+    .inset .provider-picker summary:focus:not(:focus-visible) { outline:none; }
+    .inset .provider-picker[open] summary { background:rgb(255 255 255 / .045); }
+    .inset .search:has(input:focus) { box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--text-2) 65%, transparent); }
+    .inset .suggestions { position:absolute; top:100%; left:59px; right:0; width:auto; margin-top:5px; max-height:min(60vh, 510px); overflow-y:auto; border-radius:12px; -webkit-app-region:no-drag; }
+
     .dock-wrap {
         position: fixed;
         top: calc(var(--titlebar-h) + 8px);
@@ -542,8 +542,8 @@
     }
     .provider-picker summary:focus-visible,
     .provider-menu button:focus-visible {
-        outline: 2px solid var(--accent);
-        outline-offset: 2px;
+        outline: 1px solid var(--text-2);
+        outline-offset: 1px;
     }
     .provider-menu {
         position: absolute;
@@ -561,6 +561,7 @@
         box-shadow: 0 10px 28px rgb(0 0 0 / 0.55);
     }
     .provider-menu button {
+        position: relative;
         padding: 8px 10px;
         border: 0;
         border-radius: 8px;
@@ -667,22 +668,22 @@
         box-shadow: var(--shadow-lg);
     }
     .android-nav-label { display: none; }
-    :global([data-os="android"]) .dock-wrap {
+    :global(:is([data-os="android"], [data-os="ios"])) .dock-wrap {
         top: calc(env(safe-area-inset-top, 0px) + 8px);
         width: calc(100vw - 24px);
         max-width: 520px;
     }
-    :global([data-os="android"]) .item {
+    :global(:is([data-os="android"], [data-os="ios"])) .item {
         min-height: 44px;
     }
-    :global([data-os="android"]) .item span {
+    :global(:is([data-os="android"], [data-os="ios"])) .item span {
         display: inline;
         font-size: 11px;
     }
-    :global([data-os="android"]) .search {
+    :global(:is([data-os="android"], [data-os="ios"])) .search {
         height: 46px;
     }
-    :global([data-os="android"]) .provider-picker summary {
+    :global(:is([data-os="android"], [data-os="ios"])) .provider-picker summary {
         min-height: 40px;
     }
     .search-hints {
@@ -830,11 +831,11 @@
             padding: 0 12px;
         }
     }
-    :global([data-os="android"]) .arrows,
-    :global([data-os="android"]) .mark { display: none; }
+    :global(:is([data-os="android"], [data-os="ios"])) .arrows,
+    :global(:is([data-os="android"], [data-os="ios"])) .mark { display: none; }
 
     @media (max-width: 600px) {
-        :global([data-os="android"]) .dock {
+        :global(:is([data-os="android"], [data-os="ios"])) .dock {
             width: calc(100vw - 28px);
             height: auto;
             min-height: 0;
@@ -847,8 +848,8 @@
             background: rgb(12 10 18 / 0.94);
             box-shadow: 0 18px 44px -22px rgb(0 0 0 / 0.9), inset 0 1px 0 rgb(255 255 255 / 0.08);
         }
-        :global([data-os="android"]) .items { display: contents; }
-        :global([data-os="android"]) .search {
+        :global(:is([data-os="android"], [data-os="ios"])) .items { display: contents; }
+        :global(:is([data-os="android"], [data-os="ios"])) .search {
             order: 2;
             width: 100%;
             flex: 0 0 100%;
@@ -858,10 +859,10 @@
             background: rgb(255 255 255 / 0.075);
             box-shadow: inset 0 0 0 1px rgb(255 255 255 / 0.08);
         }
-        :global([data-os="android"]) .lib { order: 1; }
-        :global([data-os="android"]) .items > .item,
-        :global([data-os="android"]) .lib > .item,
-        :global([data-os="android"]) .tail > a {
+        :global(:is([data-os="android"], [data-os="ios"])) .lib { order: 1; }
+        :global(:is([data-os="android"], [data-os="ios"])) .items > .item,
+        :global(:is([data-os="android"], [data-os="ios"])) .lib > .item,
+        :global(:is([data-os="android"], [data-os="ios"])) .tail > a {
             order: 1;
             display: flex;
             flex: 1 1 0;
@@ -875,19 +876,19 @@
             border-radius: 15px;
             color: var(--text-3);
         }
-        :global([data-os="android"]) .tail { display: contents; }
-        :global([data-os="android"]) .item {
+        :global(:is([data-os="android"], [data-os="ios"])) .tail { display: contents; }
+        :global(:is([data-os="android"], [data-os="ios"])) .item {
             font-size: 11.5px;
             font-weight: 650;
             letter-spacing: 0;
         }
-        :global([data-os="android"]) .item.active,
-        :global([data-os="android"]) .tail > a.on {
+        :global(:is([data-os="android"], [data-os="ios"])) .item.active,
+        :global(:is([data-os="android"], [data-os="ios"])) .tail > a.on {
             color: var(--accent);
             background: color-mix(in srgb, var(--accent) 13%, transparent);
         }
-        :global([data-os="android"]) .item span,
-        :global([data-os="android"]) .android-nav-label {
+        :global(:is([data-os="android"], [data-os="ios"])) .item span,
+        :global(:is([data-os="android"], [data-os="ios"])) .android-nav-label {
             display: block;
             overflow: hidden;
             max-width: 100%;
@@ -896,21 +897,21 @@
             text-overflow: ellipsis;
             white-space: nowrap;
         }
-        :global([data-os="android"]) .item :global(svg),
-        :global([data-os="android"]) .tail > a :global(svg) {
+        :global(:is([data-os="android"], [data-os="ios"])) .item :global(svg),
+        :global(:is([data-os="android"], [data-os="ios"])) .tail > a :global(svg) {
             width: 19px;
             height: 19px;
         }
-        :global([data-os="android"]) .provider-picker { max-width: 118px; }
-        :global([data-os="android"]) .provider-picker summary {
+        :global(:is([data-os="android"], [data-os="ios"])) .provider-picker { max-width: 118px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .provider-picker summary {
             min-height: 38px;
             gap: 4px;
             padding-inline: 9px;
             border-radius: 12px;
             background: rgb(255 255 255 / 0.075);
         }
-        :global([data-os="android"]) .provider-picker summary span { font-size: 11px; }
-        :global([data-os="android"]) .suggestions {
+        :global(:is([data-os="android"], [data-os="ios"])) .provider-picker summary span { font-size: 11px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .suggestions {
             width: 100%;
             max-height: min(54vh, 440px);
             overflow-y: auto;
@@ -918,9 +919,9 @@
             border-radius: 20px;
             background: rgb(12 10 18 / 0.98);
         }
-        :global([data-os="android"]) .sugg { min-height: 48px; }
-        :global([data-os="android"]) .quick-sugg { min-height: 56px; }
-        :global([data-os="android"]) .quick-add {
+        :global(:is([data-os="android"], [data-os="ios"])) .sugg { min-height: 48px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .quick-sugg { min-height: 56px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .quick-add {
             width: 44px;
             height: 44px;
             flex-basis: 44px;

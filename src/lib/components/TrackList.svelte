@@ -5,11 +5,11 @@
     import ArtistLinks from "$lib/components/ArtistLinks.svelte";
     import type { Playlist, Song } from "$lib/schema";
     import { libraryState } from "$lib/state/library.svelte";
-    import { playerState, togglePlay } from "$lib/state/player.svelte";
+    import { playerState, preparePlayback, togglePlay } from "$lib/state/player.svelte";
     import { ui } from "$lib/state/ui.svelte";
     import { trackMenu } from "$lib/actions";
     import { artistNames, formatTime } from "$lib/utils";
-    import { onMount } from "svelte";
+    import { onDestroy, onMount } from "svelte";
 
     interface Props {
         tracks: Song[];
@@ -20,17 +20,19 @@
         reorderable?: boolean;
         onreorder?: (from: number, to: number) => void;
         showAlbum?: boolean;
+        compact?: boolean;
         /** Original indices, when `tracks` is a filtered view of the playlist. */
         indices?: number[];
     }
 
-    let { tracks, onplay, playlist = null, reorderable = false, onreorder, showAlbum = true, indices }: Props = $props();
+    let { tracks, onplay, playlist = null, reorderable = false, onreorder, showAlbum = true, compact = false, indices }: Props = $props();
 
     let dragFrom = $state<number | null>(null);
     let dragOver = $state<number | null>(null);
 
     /* ---- virtualization: long lists only render the rows near the viewport ---- */
-    const ROW = 70; // 64px row + 6px gap
+    const rowHeight = $derived(compact ? 54 : 70);
+    const rowGap = $derived(compact ? 2 : 6);
     const VIRTUAL_MIN = 60;
     const OVERSCAN = 8;
 
@@ -48,8 +50,8 @@
         if (!listEl || !scroller) return;
         // How far the top of the list has scrolled above the scroller's top edge.
         const past = scroller.getBoundingClientRect().top - listEl.getBoundingClientRect().top;
-        const start = Math.max(0, Math.floor(past / ROW) - OVERSCAN);
-        const end = Math.min(tracks.length, Math.ceil((past + scroller.clientHeight) / ROW) + OVERSCAN);
+        const start = Math.min(Math.max(0, tracks.length - 1), Math.max(0, Math.floor(past / rowHeight) - OVERSCAN));
+        const end = Math.min(tracks.length, Math.max(start + 1, Math.ceil((past + scroller.clientHeight) / rowHeight) + OVERSCAN));
         if (start !== range.start || end !== range.end) range = { start, end };
     }
 
@@ -73,12 +75,20 @@
     // The list length changed (filtering, adds/removes): recompute the window.
     $effect(() => {
         void tracks.length;
+        void rowHeight;
         schedule();
     });
 
     function isCurrent(track: Song) {
         return playerState.currentTrack?.id === track.id;
     }
+
+    let prepareTimer: ReturnType<typeof setTimeout>;
+    function prepareSelection(track: Song) {
+        clearTimeout(prepareTimer);
+        if (!isCurrent(track)) prepareTimer = setTimeout(() => preparePlayback(track), 300);
+    }
+    onDestroy(() => clearTimeout(prepareTimer));
 
     function play(i: number, track: Song) {
         if (isCurrent(track) && (!playlist || playerState.currentPlaylist?.id === playlist.id)) togglePlay();
@@ -93,10 +103,11 @@
 
 <div
     class="tracklist"
+    class:compact
     class:virtual
     role="list"
     bind:this={listEl}
-    style:height={virtual ? `${tracks.length * ROW - 6}px` : undefined}
+    style:height={virtual ? `${tracks.length * rowHeight - rowGap}px` : undefined}
 >
     {#each visible as track, j (track.id)}
         {@const i = offset + j}
@@ -109,6 +120,10 @@
             class:drop-above={dragOver === i && dragFrom !== null && dragFrom > i}
             class:drop-below={dragOver === i && dragFrom !== null && dragFrom < i}
             role="listitem"
+            onpointerenter={(event) => { if (event.pointerType === 'mouse') prepareSelection(track); }}
+            onpointerleave={() => clearTimeout(prepareTimer)}
+            onfocusin={() => prepareSelection(track)}
+            onfocusout={() => clearTimeout(prepareTimer)}
             draggable={reorderable}
             ondragstart={(e) => {
                 dragFrom = i;
@@ -125,7 +140,7 @@
                 drop();
             }}
             style:animation-delay={virtual ? undefined : `${Math.min(i, 20) * 18}ms`}
-            style:top={virtual ? `${i * ROW}px` : undefined}
+            style:top={virtual ? `${i * rowHeight}px` : undefined}
         >
             <span class="num">
                 {#if current && !playerState.paused}
@@ -139,7 +154,7 @@
 
             <span class="title-cell">
                 <button class="cover-play" aria-label="Play {track.title}" onclick={() => play(i, track)}>
-                    <Cover thumbnails={track.thumbnails} title={track.title} size={42} radius="var(--r-xs)" />
+                    <Cover thumbnails={track.thumbnails} title={track.title} size={compact ? 36 : 42} radius="var(--r-xs)" />
                 </button>
                 <span class="title-text">
                     <button
@@ -189,6 +204,11 @@
         flex-direction: column;
         gap: 6px;
     }
+    .tracklist.compact { gap:2px; }
+    .compact .track { height:52px; border-radius:10px; background:transparent; border-color:transparent; animation:none; transition:background .14s, border-color .14s; }
+    .compact .track:hover { transform:none; background:rgb(255 255 255 / .06); }
+    .compact .track.current { background:var(--accent-soft); border-color:color-mix(in srgb,var(--accent) 24%,transparent); box-shadow:none; }
+    .compact .num { font-size:12px; font-weight:570; }
     /* Virtualized: a sized box with absolutely positioned rows. */
     .tracklist.virtual {
         position: relative;

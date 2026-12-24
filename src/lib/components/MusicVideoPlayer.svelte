@@ -4,6 +4,7 @@
     import Cover from "$lib/components/Cover.svelte";
     import Slider from "$lib/components/Slider.svelte";
     import ArtistLinks from "$lib/components/ArtistLinks.svelte";
+    import { isMobile } from "$lib/platform";
     import { client } from "$lib/ephaptic";
     import {
         playerState,
@@ -35,6 +36,7 @@
         idle?: boolean;
         entryTime?: number;
         entryPlaying?: boolean;
+        standalone?: boolean;
         onselectvideo: (video: Song) => void;
         onretry: () => void;
     }
@@ -49,6 +51,7 @@
         idle = false,
         entryTime = 0,
         entryPlaying = true,
+        standalone = false,
         onselectvideo,
         onretry,
     }: Props = $props();
@@ -56,12 +59,42 @@
     // When the selected video is the exact same YouTube ID as the currently playing song,
     // Zeta's main <audio> engine keeps playing uninterrupted and the <video> simply mirrors
     // its clock (100% gapless transitions between Lyrics / Stage / Visualizer / Video).
-    const sameRecording = $derived(track.id === `yt:${videoId}`);
+    const sameRecording = $derived(!standalone && track.id === `yt:${videoId}`);
 
     let stream = $state<VideoStreamInfo | null>(null);
     let streamLoading = $state(false);
     let streamError = $state("");
     let streamReq = 0;
+    let highQuality = $state(true);
+    let triedFastStream = false;
+    function prefersHD() {
+        try { return localStorage.getItem("zeta:video-quality") !== "fast"; } catch { return true; }
+    }
+    function videoFailed(reason: string) {
+        if (highQuality && !triedFastStream) {
+            triedFastStream = true;
+            if (videoReady) resumeVideo = { time: shownTime, play: !shownPaused };
+            highQuality = false;
+            void loadStream(videoId);
+        } else streamError = reason;
+    }
+    let resumeVideo: { time: number; play: boolean } | null = null;
+    function switchQuality() {
+        resumeVideo = { time: shownTime, play: !shownPaused };
+        highQuality = !highQuality;
+        triedFastStream = false;
+        try { localStorage.setItem("zeta:video-quality", highQuality ? "hd" : "fast"); } catch { /* storage unavailable */ }
+        void loadStream(videoId);
+    }
+    let embed = $state(false);
+    let audioOwnerId = $state("");
+    function useEmbed() {
+        ++streamReq;
+        stream = null;
+        streamLoading = false;
+        embed = true;
+        audioOwnerId = track.id;
+    }
 
     let stageEl = $state<HTMLDivElement>();
     let wrapEl = $state<HTMLDivElement>();
@@ -75,7 +108,7 @@
     let localPaused = $state(false);
     let videoReady = $state(false);
     let picksOpen = $state(false);
-    let removeBars = $state(true);
+    let removeBars = $state(false);
 
     // Detected black-bar crop fractions (0..0.24) on top/bottom and left/right.
     let cropY = $state(0);
@@ -147,6 +180,10 @@
     async function loadStream(id: string) {
         if (!id) return;
         const req = ++streamReq;
+        embed = false;
+        audioOwnerId = "";
+        localTime = 0;
+        localDuration = 0;
         streamLoading = true;
         streamError = "";
         videoReady = false;
@@ -156,7 +193,7 @@
         smoothCropX = 0;
         smoothCropY = 0;
         try {
-            const info = await client.musicVideoStream(id);
+            const info = await client.musicVideoStream(id, highQuality ? "high" : "auto");
             if (req !== streamReq) return;
             stream = info;
             naturalW = info.width || 1280;
@@ -164,7 +201,7 @@
             if (info.duration) localDuration = info.duration;
         } catch (err: any) {
             if (req !== streamReq) return;
-            streamError = err?.message ?? String(err);
+            videoFailed(err?.message ?? String(err));
         } finally {
             if (req === streamReq) streamLoading = false;
         }
@@ -172,20 +209,26 @@
 
     $effect(() => {
         const id = videoId;
-        if (id) untrack(() => loadStream(id));
+        if (id) untrack(() => {
+            resumeVideo = null;
+            highQuality = prefersHD();
+            triedFastStream = false;
+            void loadStream(id);
+        });
     });
 
-    // Manage seamless audio handoff between Zeta's main <audio> and a separate music video.
     $effect(() => {
-        const isSame = sameRecording;
-        const hasStream = !!stream;
-        if (!hasStream) return;
-        if (!isSame) {
-            // Pause main song audio while the separate music video plays its own audio.
-            untrack(() => {
-                if (!playerState.paused) playerState.paused = true;
-            });
-        }
+        const quality = highQuality;
+        if (!videoId || embed || videoReady || streamError) return;
+        const timer = setTimeout(() => {
+            ++streamReq;
+            if (quality === highQuality) videoFailed("The video source took too long to start.");
+        }, 14000);
+        return () => clearTimeout(timer);
+    });
+
+    $effect(() => {
+        if (audioOwnerId && playerState.currentTrack?.id === audioOwnerId && !playerState.paused) playerState.paused = true;
     });
 
     // Keep <video> synced with Zeta's main <audio> when sameRecording === true.
@@ -227,14 +270,16 @@
             if (!playerState.paused) void videoEl.play().catch(() => {});
         } else {
             const dur = videoEl.duration || stream?.duration || 0;
-            const startAt = entryTime > 0.5 && (!dur || entryTime < dur - 3) ? entryTime : 0;
+            const position = resumeVideo?.time ?? entryTime;
+            const play = resumeVideo?.play ?? entryPlaying;
+            resumeVideo = null;
+            const startAt = position > 0.5 && (!dur || position < dur - 3) ? position : 0;
             videoEl.currentTime = startAt;
             localTime = startAt;
             if (audioEl) audioEl.currentTime = startAt;
-            localPaused = !entryPlaying;
-            if (entryPlaying) {
-                void videoEl.play().catch(() => {});
-                if (audioEl) void audioEl.play().catch(() => {});
+            localPaused = !play;
+            if (play) {
+                void videoEl.play().catch(() => { localPaused = true; });
             }
         }
         sampleVideoFrame();
@@ -308,7 +353,9 @@
     }
 
     function sampleVideoFrame() {
-        if (!videoEl || videoEl.readyState < 2 || ui.lite) return;
+        // Android plays cross-origin media directly. Canvas readback requires
+        // CORS permission that a playable media URL may not grant.
+        if (isMobile || !videoEl || videoEl.readyState < 2 || ui.lite) return;
         if (!sampleCanvas) {
             sampleCanvas = document.createElement("canvas");
             sampleCanvas.width = SAMPLE_W;
@@ -474,7 +521,7 @@
     });
 
     onMount(() => {
-        const timer = setInterval(sampleVideoFrame, 120);
+        const timer = isMobile ? undefined : setInterval(sampleVideoFrame, 120);
         const ro = new ResizeObserver(measureWrap);
         if (wrapEl) ro.observe(wrapEl);
         measureWrap();
@@ -487,12 +534,13 @@
     onDestroy(() => {
         // Restore the song's album-cover palette and seamlessly continue song playback at the video's timestamp!
         artworkState.restyle();
-        if (!sameRecording) {
+        ++streamReq;
+        if (audioOwnerId && playerState.currentTrack?.id === audioOwnerId) {
             const dur = playerState.duration || track.duration || 0;
             if (localTime > 0.5 && (!dur || localTime < dur - 1)) {
                 seek(localTime);
             }
-            if (!localPaused || entryPlaying) {
+            if (!localPaused) {
                 playerState.paused = false;
             }
         }
@@ -514,7 +562,14 @@
     </div>
 
     <div class="mv-viewport-wrap" bind:this={wrapEl}>
-        {#if stream && !streamError}
+        {#if embed}
+            <div class="mv-embed">
+                <iframe title={selectedVideo?.title || track.title} src={`https://www.youtube-nocookie.com/embed/${videoId}?playsinline=1&autoplay=1`}
+                    referrerpolicy="strict-origin-when-cross-origin" allow="autoplay; fullscreen; encrypted-media; picture-in-picture" allowfullscreen></iframe>
+                <div><button class="btn" onclick={() => loadStream(videoId)}>Retry Zeta player</button>
+                    <button class="btn" onclick={() => client.openMusicVideo(videoId)}>Open on YouTube</button></div>
+            </div>
+        {:else if stream && !streamError}
             <!-- svelte-ignore a11y_click_events_have_key_events -->
             <!-- svelte-ignore a11y_no_static_element_interactions -->
             <div
@@ -527,7 +582,7 @@
                 <video
                     bind:this={videoEl}
                     src={stream.videoUrl}
-                    crossorigin="anonymous"
+                    crossorigin={isMobile ? undefined : "anonymous"}
                     playsinline
                     muted={sameRecording || !!stream.audioUrl || playerState.muted}
                     style:transform="scale({videoScale.toFixed(4)})"
@@ -550,6 +605,7 @@
                     }}
                     onwaiting={() => audioEl?.pause()}
                     onplaying={() => {
+                        if (!sameRecording) audioOwnerId = track.id;
                         if (!sameRecording && !localPaused && audioEl) {
                             audioEl.currentTime = videoEl!.currentTime;
                             void audioEl.play().catch(() => {});
@@ -562,7 +618,7 @@
                         }
                     }}
                     onerror={() => {
-                        streamError = "Couldn't play this video stream.";
+                        videoFailed("Couldn't play this video stream.");
                     }}
                 ></video>
 
@@ -570,11 +626,12 @@
                     <audio
                         bind:this={audioEl}
                         src={stream.audioUrl}
-                        crossorigin="anonymous"
+                        onerror={() => { videoFailed("The video audio could not be played."); }}
+                        crossorigin={isMobile ? undefined : "anonymous"}
                     ></audio>
                 {/if}
             </div>
-        {:else if streamLoading || loadingVideos}
+        {:else if !streamError && (streamLoading || loadingVideos)}
             <div class="mv-state">
                 <span class="spin"><Icon name="loader-circle" /></span>
                 <span>Loading music video…</span>
@@ -583,6 +640,10 @@
             <div class="mv-state">
                 <Icon name="triangle-alert" />
                 <span>{streamError || videoError}</span>
+                {#if videoId}
+                    <button class="btn" onclick={useEmbed}>Use YouTube player</button>
+                    <button class="btn" onclick={() => client.openMusicVideo(videoId)}>Open on YouTube</button>
+                {/if}
                 <button class="btn" onclick={() => (streamError ? loadStream(videoId) : onretry())}>
                     <Icon name="refresh-cw" /> Try again
                 </button>
@@ -643,6 +704,7 @@
             </button>
         </div>
 
+        {#if !embed}
         <div class="mv-ctl">
             <div class="mv-progress">
                 <Slider
@@ -668,10 +730,10 @@
                 <button
                     class="big-play"
                     title="Play/Pause"
-                    disabled={streamLoading || loadingVideos}
+                    disabled={!videoReady}
                     onclick={toggleVideoPlay}
                 >
-                    {#if streamLoading || loadingVideos}
+                    {#if !videoReady && !streamError}
                         <span class="spin"><Icon name="loader-circle" /></span>
                     {:else}
                         <Icon name={shownPaused ? "play" : "pause"} />
@@ -694,8 +756,14 @@
                     title={removeBars ? "Cropping black bars & filling screen" : "Showing original video frame"}
                     onclick={() => (removeBars = !removeBars)}
                 >
-                    <Icon name="maximize-2" /> {removeBars ? "Auto-crop" : "Fit"}
+                    <Icon name="maximize-2" /> {removeBars ? isMobile ? "Fill" : "Auto-crop" : "Fit"}
                 </button>
+                {#if videoReady || highQuality}
+                    <button class="chip" aria-label="Prefer higher video quality" aria-pressed={highQuality}
+                        title={highQuality ? "Use fast-start quality" : "Prefer HD up to 1080p"} onclick={switchQuality}>
+                        {#if videoReady}{naturalH}p{:else}HD{/if}
+                    </button>
+                {/if}
                 {#if videos.length > 1}
                     <button
                         class="chip"
@@ -715,13 +783,17 @@
                 </button>
                 <Slider value={playerState.muted ? 0 : playerState.volume} max={1} live onchange={setVolume} label="Volume" />
                 <Icon name="volume-2" />
-                <AirPlayButton disabled={!playerState.stream?.data?.byteLength} />
+                <AirPlayButton />
             </div>
         </div>
+        {/if}
     </div>
 </div>
 
 <style>
+    .mv-embed { width:100%; height:100%; display:grid; grid-template-rows:minmax(0,1fr) auto; gap:8px; }
+    .mv-embed iframe { width:100%; height:100%; border:0; border-radius:12px; }
+    .mv-embed > div { display:flex; justify-content:center; gap:8px; }
     .mv-stage {
         position: relative;
         z-index: 1;

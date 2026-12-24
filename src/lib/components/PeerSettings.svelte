@@ -3,9 +3,14 @@
     import QRCode from 'qrcode';
     import jsQR from 'jsqr';
     import { peers } from '$lib/state/peers.svelte';
+    import { ui } from '$lib/state/ui.svelte';
+    import { deviceTransfers } from '$lib/state/device-transfer.svelte';
+    import { playerState, getUpcomingTrack } from '$lib/state/player.svelte';
+    import { isLiveRadio } from '$lib/live-radio';
     import { wayship } from '$lib/state/wayship.svelte';
     import { toasts } from '$lib/state/toast.svelte';
     import { client } from '$lib/ephaptic';
+    import { isAndroid } from '$lib/platform';
     import type { Song } from '$lib/schema';
 
     let { includeAudio }: { includeAudio: boolean } = $props();
@@ -21,7 +26,7 @@
     let query = $state('');
     let results = $state<Song[]>([]);
     let diagnosticsCopied = $state(false);
-    const guest = $derived(peers.links.find((link) => !link.host && link.connected && link.mode !== 'backup'));
+    const guest = $derived(peers.links.find((link) => !link.host && link.connected && (link.mode === 'remote' || link.mode === 'party')));
 
     $effect(() => {
         const pairing = peers.pending?.code;
@@ -164,46 +169,83 @@
     <div class="wayship-box">
         <div class="wayship-head">
             <div>
-                <span class="wayship-eyebrow">Wayship P2P Cloud Mesh</span>
-                <h2>Connect with Wayship</h2>
+                <span class="wayship-eyebrow">Zeta identity</span>
+                <h2>{wayship.connected ? "Signed in with Wayship" : "Sign in with Wayship"}</h2>
                 <p class="muted">
-                    Sign in on your desktop and phone to automatically discover your devices and sync listening stats, playlists, and favourites anywhere—even across different networks.
+                    Sign in on both devices to share playlists, favourites and listening stats directly when both are online.
                 </p>
             </div>
             {#if wayship.connected}
-                <button class="btn" onclick={() => wayship.disconnect()}>Disconnect</button>
+                <button class="btn" onclick={() => wayship.disconnect()}>Sign out</button>
             {:else}
                 <button class="btn btn-primary" disabled={wayship.connecting} onclick={() => wayship.signInWithBrowser()}>
-                    {wayship.connecting ? 'Waiting for Wayship…' : 'Connect with Wayship'}
+                    {wayship.connecting ? 'Waiting for Wayship…' : 'Sign in with Wayship'}
                 </button>
             {/if}
         </div>
 
         {#if wayship.connected}
+            {#if isAndroid}
+                <p class="muted">Wayship remote controls stay available while you use other apps. Disconnect here to turn them off, or use Stop in the background control notification when shown.</p>
+            {/if}
             <div class="wayship-status">
-                <span class="pulse-dot" aria-hidden="true"></span>
-                <span>
-                    Connected as <strong>{wayship.displayName || wayship.handle}</strong>
-                    {#if wayship.handle}<small class="muted">(@{wayship.handle})</small>{/if}
-                    · <small class="muted">{wayship.deviceName}</small>
+                {#if !wayship.reconnecting}<span class="pulse-dot" aria-hidden="true"></span>{/if}
+                <span aria-live="polite">
+                    {#if wayship.authorizationRejected}
+                        Wayship rejected this sign-in. Zeta will retry automatically.
+                    {:else if wayship.reconnecting}
+                        Reconnecting to Wayship…
+                    {:else}
+                        Connected as <strong>{wayship.displayName || wayship.handle}</strong>
+                        {#if wayship.handle}<small class="muted">(@{wayship.handle})</small>{/if}
+                        · <small class="muted">{wayship.deviceName}</small>
+                    {/if}
                 </span>
-                <button class="btn" onclick={() => run(() => wayship.announce())}>Refresh peers</button>
+                {#if wayship.authorizationRejected}
+                    <button class="btn" disabled={wayship.connecting} onclick={() => wayship.signInWithBrowser()}>
+                        {wayship.connecting ? 'Waiting for Wayship…' : 'Reconnect account'}
+                    </button>
+                {:else}
+                    <button class="btn" onclick={() => run(() => wayship.announce())}>Refresh peers</button>
+                {/if}
             </div>
 
             {#if wayship.onlinePeers.length}
                 <div class="wayship-peers" role="list" aria-label="Online Wayship devices">
-                    {#each wayship.onlinePeers as wp (wp.peer_id)}
+                    {#each wayship.orderedPeers as wp (wp.peer_id)}
                         {@const linked = peers.links.find((l) => l.wayshipPeerId === wp.peer_id)}
                         {@const connected = linked?.connected === true}
+                        {@const remote = linked?.mode === 'remote'}
                         <div class="wayship-peer" role="listitem">
                             <div class="wayship-peer-info">
                                 <span class="pulse-dot" aria-hidden="true"></span>
                                 <strong>{wp.device_name || 'Zeta device'}</strong>
-                                <small class="muted">{connected ? 'Connected · synced' : linked ? 'Connecting…' : 'Online on Wayship'}</small>
+                                <small class="muted">
+                                    {#if remote}{connected ? 'Remote control active' : 'Connecting remote control…'}
+                                    {:else if linked?.mode === 'sync'}{connected ? 'Library sync' : 'Connecting library sync…'}
+                                    {:else}{connected ? 'Connected' : linked ? 'Connecting…' : 'Online on Wayship'}{/if}
+                                </small>
                             </div>
-                            <button class="btn" class:btn-primary={!linked} disabled={connected || !!linked} onclick={() => run(() => wayship.connectPeer(wp.peer_id, 'remote'))}>
-                                {connected ? 'Connected' : linked ? 'Connecting…' : 'Connect'}
-                            </button>
+                            <div class="buttons">
+                                {#if wp.meta?.playbackTransfer === 1 && (!linked || linked.mode === 'sync')}
+                                    <button class="btn btn-primary" disabled={!playerState.currentTrack || isLiveRadio(playerState.currentTrack.id) || !!deviceTransfers.outgoing || !!deviceTransfers.incoming}
+                                        onclick={() => run(() => wayship.sendPlaybackTransfer(wp.peer_id, 'playback'))}>Move playback to {wp.device_name || "device"}</button>
+                                    <button class="btn" disabled={!getUpcomingTrack() || !!deviceTransfers.outgoing || !!deviceTransfers.incoming}
+                                        onclick={() => run(() => wayship.sendPlaybackTransfer(wp.peer_id, 'queue'))}>Send upcoming songs</button>
+                                {/if}
+                                <button class="btn" aria-pressed={wayship.pinnedPeer === wp.peer_id}
+                                    aria-label={`${wayship.pinnedPeer === wp.peer_id ? 'Unpin' : 'Pin'} ${wp.device_name}`}
+                                    onclick={() => wayship.togglePin(wp.peer_id)}>{wayship.pinnedPeer === wp.peer_id ? "Unpin" : "Pin"}</button>
+                                {#if remote}
+                                    <button class="btn" onclick={() => peers.disconnect(linked.id)}>Stop remote control</button>
+                                {:else}
+                                    <button class="btn" class:btn-primary={!linked} disabled={!!linked && linked.mode !== 'sync'}
+                                        onclick={() => run(() => wayship.connectPeer(wp.peer_id, 'remote'))}>Remote control</button>
+                                {/if}
+                                <button class="btn" aria-label={`Send backup to ${wp.device_name || 'Zeta device'}`}
+                                    disabled={(!!linked && !connected) || peers.progress !== null}
+                                    onclick={() => run(() => wayship.sendBackup(wp.peer_id, includeAudio))}>Send backup</button>
+                            </div>
                         </div>
                     {/each}
                 </div>
@@ -211,7 +253,11 @@
                 <p class="muted">No other Zeta devices are online on your Wayship account right now. Open Zeta and connect Wayship on another device, then it will appear here.</p>
             {/if}
             <details class="diagnostics">
-                <summary>Wayship diagnostics</summary>
+                <summary>Device settings and diagnostics</summary>
+<button class="btn" onclick={async () => {
+                        const name = await ui.prompt("Rename this device", { value: wayship.deviceName, confirmLabel: "Save name" });
+                        if (name?.trim()) await run(() => wayship.renameDevice(name));
+                    }}>Rename this device</button>
                 <pre>{diagnosticsText}</pre>
                 <button class="btn" type="button" onclick={() => run(copyDiagnostics)}>{diagnosticsCopied ? 'Copied' : 'Copy diagnostics'}</button>
             </details>
@@ -298,7 +344,7 @@
     {#if peers.progress !== null}<progress aria-label="Backup transfer" value={peers.progress} max="1"></progress>{/if}
     {#each peers.links.filter((link) => link.connected) as link (link.id)}
         <div class="buttons">
-            <span>{link.mode === 'party' ? 'Listening party' : link.mode === 'backup' ? 'Backup transfer' : 'Remote control'}{link.deviceName ? ` · ${link.deviceName}` : ''}</span>
+            <span>{link.mode === 'party' ? 'Listening party' : link.mode === 'backup' ? 'Backup transfer' : link.mode === 'sync' ? 'Library sync' : 'Remote control'}{link.deviceName ? ` · ${link.deviceName}` : ''}</span>
             {#if link.mode === 'backup' && link.host}
                 <button class="btn" disabled={peers.progress !== null} onclick={() => run(() => peers.sendBackup(link.id))}>Send backup again</button>
             {:else}

@@ -32,7 +32,7 @@ jobs:
           cache: npm
       - name: Verify release version and credentials
         env:
-          VITE_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          VITE_LASTFM_API_KEY: ${{ vars.LASTFM_API_KEY || secrets.LASTFM_API_KEY }}
           VITE_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
         run: |
           node --input-type=module <<'JS'
@@ -45,8 +45,7 @@ jobs:
           JS
       - run: npm ci
       - run: npm run check
-      - run: npm run test:android
-      - run: npm run test:scrobbling
+      - run: node --experimental-strip-types --test tests/*.test.mjs
 
   # All publishers upload into one draft; users only see the complete release.
   prepare-release:
@@ -99,7 +98,7 @@ jobs:
       - run: npm ci
       - name: Compile SvelteKit and Electron
         env:
-          VITE_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          VITE_LASTFM_API_KEY: ${{ vars.LASTFM_API_KEY || secrets.LASTFM_API_KEY }}
           VITE_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
         run: npm run build
       - name: Build and upload desktop packages
@@ -134,7 +133,7 @@ jobs:
       - run: npm ci
       - name: Build and sync Android web assets
         env:
-          VITE_LASTFM_API_KEY: ${{ secrets.LASTFM_API_KEY }}
+          VITE_LASTFM_API_KEY: ${{ vars.LASTFM_API_KEY || secrets.LASTFM_API_KEY }}
           VITE_LASTFM_API_SECRET: ${{ secrets.LASTFM_API_SECRET }}
         run: npm run android:sync
       - name: Restore Android signing key
@@ -152,7 +151,7 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: ./gradlew --no-daemon assembleRelease lintRelease
+        run: ./gradlew --no-daemon assembleRelease testReleaseUnitTest lintRelease
       - name: Verify and upload Android APK
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

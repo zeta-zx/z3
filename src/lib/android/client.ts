@@ -1,5 +1,7 @@
+import { isAndroid, isIOS } from '../platform';
 import { Capacitor, CapacitorHttp, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { anameCatalogUrl, anameLink, parseAnamePage } from '../aname';
+import { isStationPlaylist, mediaType, parseStationUrl, resolveStation, type StationResponse } from '../live-radio';
 import { Directory, Filesystem } from '@capacitor/filesystem';
 import { FileTransfer } from '@capacitor/file-transfer';
 import type { NearbyEndpoint } from '../nearby-pairing';
@@ -8,11 +10,13 @@ import type { Library, Song, Stream } from '../schema';
 import { androidStorage as storage, MUSIC_PATH, rememberSong, requirePlaylist, type StoredSong } from './storage';
 import * as providers from './providers';
 import { androidScrobbling } from './scrobbling';
-import { getStreamingQuality, type AudioQuality } from '../audio-quality';
+import { isPublicTrackId } from '../track-links';
+import { getStreamingQuality, isAudioQuality, type AudioQuality } from '../audio-quality';
 
 type LocatedSong = StoredSong & { directory: Directory };
 const rangedDownload = registerPlugin<{
-    download(options: { url: string; path: string; size: number }): Promise<void>;
+    download(options: { url: string; path: string; size: number; ticket?: string; userAgent?: string }): Promise<void>;
+    addListener(event: 'playable', callback: (data: { ticket: string }) => void): Promise<PluginListenerHandle>;
 }>('ZetaMediaDownload');
 const nearby = registerPlugin<{
     listen(): Promise<NearbyEndpoint>;
@@ -22,6 +26,27 @@ const nearby = registerPlugin<{
 }>('ZetaNearby');
 const downloads = new Map<string, Promise<LocatedSong>>();
 const temporary = new Map<string, LocatedSong>();
+// A completed cache file survives process death until Android or the user clears
+// it. Partial downloads never qualify. Include quality in new cache filenames.
+const cachedFormats = [
+    ['m4a', 'audio/mp4'], ['webm', 'audio/webm'], ['mp4', 'video/mp4'],
+] as const;
+
+async function cachedAudio(id: string, quality: AudioQuality) {
+    const base = `${MUSIC_PATH}/audio/${encodeURIComponent(id)}.${quality}.`;
+    const previous = temporary.get(id);
+    const candidates = cachedFormats.map(([ext, mimetype]) => ({ file: base + ext, mimetype }));
+    if (previous?.file?.startsWith(base)) candidates.sort((a, b) => Number(b.file === previous.file) - Number(a.file === previous.file));
+    for (const candidate of candidates) {
+        try {
+            const info = await Filesystem.stat({ directory: Directory.Cache, path: candidate.file });
+            if (info.type === 'file' && info.size > 0) return candidate;
+        } catch (error) {
+            if ((error as { code?: string }).code !== 'OS-PLUG-FILE-0008') throw error;
+        }
+    }
+}
+
 const files = registerPlugin<{ importAudio(): Promise<{ songs: StoredSong[] }> }>('ZetaFiles');
 const onlineBridge = registerPlugin<{
     addListener(eventName: 'onlineSearch', listenerFunc: (request: { requestId: string; query: string }) => void): Promise<PluginListenerHandle>;
@@ -52,7 +77,7 @@ async function reportOnlineRequestError(requestId: string, error: unknown) {
     }
 }
 
-const onlineBridgeListeners = Promise.all([
+const onlineBridgeListeners = isAndroid ? Promise.all([
     onlineBridge.addListener('onlineSearch', async ({ requestId, query }) => {
         try {
             const results = await Promise.allSettled([
@@ -94,7 +119,7 @@ const onlineBridgeListeners = Promise.all([
         console.error('[android-auto] Could not disable the unavailable online music bridge:', bridgeError);
     });
     return [] as PluginListenerHandle[];
-});
+}) : undefined;
 
 void onlineBridgeListeners;
 
@@ -110,13 +135,13 @@ async function library(): Promise<Library> {
     };
 }
 
-async function download(id: string, track?: Song, save = true, quality: AudioQuality = 'best'): Promise<LocatedSong> {
-    const requestKey = `${save ? 'saved' : 'cache'}:${id}`;
+async function download(id: string, track?: Song, save = true, quality: AudioQuality = 'best', onPlayable?: (uri: string, mimetype: string) => void): Promise<LocatedSong> {
+    if (!isAudioQuality(quality)) throw new Error('Invalid audio quality.');
+    const requestKey = save ? `saved:${id}` : `cache:${quality}:${id}`;
     const existing = downloads.get(requestKey);
     if (existing) return existing;
     const pending = (async () => {
-        const data = await storage.snapshot();
-        const stored = data.songs[id];
+        const stored = await storage.song(id);
         if (stored?.file) {
             try {
                 await Filesystem.stat({ directory: Directory.Data, path: stored.file });
@@ -125,31 +150,37 @@ async function download(id: string, track?: Song, save = true, quality: AudioQua
                 if ((error as { code?: string }).code !== 'OS-PLUG-FILE-0008') throw error;
             }
         }
-        const cached = temporary.get(id);
-        if (!save && cached?.file) {
-            try {
-                await Filesystem.stat({ directory: cached.directory, path: cached.file });
-                return cached;
-            } catch (error) {
-                if ((error as { code?: string }).code !== 'OS-PLUG-FILE-0008') throw error;
-                temporary.delete(id);
-            }
-        }
         const song = track ?? stored?.song ?? songCache.get(id);
         if (!song) throw new Error('Search for this song again before downloading it.');
+        if (!save) {
+            const cached = await cachedAudio(id, quality);
+            if (cached) {
+                const result = { ...cached, song, directory: Directory.Cache };
+                temporary.set(id, result);
+                return result;
+            }
+        }
         const directory = save ? Directory.Data : Directory.Cache;
         if (!save) await Filesystem.mkdir({ directory, path: `${MUSIC_PATH}/audio`, recursive: true }).catch((error) => {
             if (error.code !== 'OS-PLUG-FILE-0010') throw error;
         });
         let lastError: unknown;
         for await (const audio of providers.resolveAudioCandidates(id, quality)) {
+            if (isIOS && audio.mimetype.includes('webm')) continue;
             const extension = audio.mimetype.includes('webm') ? 'webm' : audio.mimetype.startsWith('video/') ? 'mp4' : 'm4a';
-            const path = `${MUSIC_PATH}/audio/${encodeURIComponent(id)}.${extension}`;
-            const temp = `${path}.${crypto.randomUUID()}.part`;
+            const path = `${MUSIC_PATH}/audio/${encodeURIComponent(id)}${save ? '' : '.' + quality}.${extension}`;
+            const ticket = crypto.randomUUID();
+            const temp = `${path}.${ticket}.part`;
+            let listener: PluginListenerHandle | undefined;
             try {
                 const destination = await Filesystem.getUri({ directory, path: temp });
-                if (id.startsWith('yt:') && audio.contentLength) {
-                    await rangedDownload.download({ url: audio.url, path: destination.uri, size: audio.contentLength });
+                if (isAndroid && id.startsWith('yt:')) {
+                    if (onPlayable) {
+                        listener = await rangedDownload.addListener('playable', (event) => {
+                            if (event.ticket === ticket) onPlayable(`zeta-buffer://audio/${ticket}`, audio.mimetype);
+                        });
+                    }
+                    await rangedDownload.download({ url: audio.url, path: destination.uri, size: audio.contentLength ?? 0, ticket: onPlayable ? ticket : undefined, userAgent: navigator.userAgent });
                 } else {
                     await FileTransfer.downloadFile({
                         url: audio.url, path: destination.uri,
@@ -163,6 +194,8 @@ async function download(id: string, track?: Song, save = true, quality: AudioQua
                 lastError = error;
                 await Filesystem.deleteFile({ directory, path: temp }).catch(() => {});
                 continue;
+            } finally {
+                await listener?.remove();
             }
             const result = { song: { ...song, isDownloaded: save }, file: path, mimetype: audio.mimetype, directory };
             if (save) await storage.edit((state) => rememberSong(state, result));
@@ -191,6 +224,25 @@ export async function importAudio(): Promise<void> {
     });
 }
 
+const iosUpdateStatus = () => ({ current: "", phase: "idle" as const });
+
+// The HTTP bridge buffers whole responses, so ask a live stream only for its
+// headers. Servers that refuse HEAD are left for the native player to judge.
+async function probeStation(url: string): Promise<StationResponse> {
+    const options = { url, connectTimeout: 10_000, readTimeout: 10_000 };
+    if (isStationPlaylist('', url)) {
+        const response = await CapacitorHttp.get({ ...options, responseType: 'text' });
+        if (response.status !== 200) throw new Error(`The station returned HTTP ${response.status}.`);
+        return { type: 'audio/x-mpegurl', text: String(response.data) };
+    }
+    const response = await CapacitorHttp.request({ ...options, method: 'HEAD' })
+        .catch(() => { throw new Error('Could not reach the station. Check the URL and your connection.'); });
+    if (response.status === 404) throw new Error('The station returned HTTP 404.');
+    if (response.status !== 200) return { type: '' };
+    const header = (name: string) => Object.entries(response.headers).find(([key]) => key.toLowerCase() === name)?.[1];
+    return { type: mediaType(header('content-type')), name: header('icy-name') };
+}
+
 export const androidClient: Routes = {
     ...androidScrobbling,
     nearbyListen: () => nearby.listen(),
@@ -198,7 +250,7 @@ export const androidClient: Routes = {
     nearbyClose: () => nearby.close(),
     nearbySend: (addresses, port, packet) => nearby.send({ addresses, port, packet }),
     async wayshipConnect(deviceName) {
-        const label = (deviceName?.trim() || 'Android').slice(0, 60);
+        const label = (deviceName?.trim() || (isIOS ? 'iPhone' : 'Android')).slice(0, 60);
         const url = new URL('https://wayship.link/connect');
         url.searchParams.set('app', 'zeta');
         url.searchParams.set('name', 'Zeta');
@@ -238,9 +290,12 @@ export const androidClient: Routes = {
             await Browser.close().catch(() => {});
         }
     },
-    updateStatus: async () => (await import('./updates')).updateRoutes.updateStatus(),
-    checkForZetaUpdate: async () => (await import('./updates')).updateRoutes.checkForZetaUpdate(),
-    applyZetaUpdate: async () => (await import('./updates')).updateRoutes.applyZetaUpdate(),
+    updateStatus: async () => isIOS ? iosUpdateStatus() : (await import('./updates')).updateRoutes.updateStatus(),
+    checkForZetaUpdate: async () => isIOS ? iosUpdateStatus() : (await import('./updates')).updateRoutes.checkForZetaUpdate(),
+    applyZetaUpdate: async () => isIOS ? iosUpdateStatus() : (await import('./updates')).updateRoutes.applyZetaUpdate(),
+    radioResolve: async (input) => resolveStation(input, probeStation, true),
+    radioStream: async (url) => parseStationUrl(url, true).href,
+    async radioStop() {},
     async anameCatalog(search) {
         const response = await CapacitorHttp.get({
             url: anameCatalogUrl(search), connectTimeout: 15_000, readTimeout: 15_000,
@@ -294,15 +349,40 @@ export const androidClient: Routes = {
         return res;
     },
     musicSearchSuggestions: providers.suggestions,
+    async musicTrack(id) {
+        if (!isPublicTrackId(id)) throw new Error('Invalid Zeta track link.');
+        return (await storage.snapshot()).songs[id]?.song ?? songCache.get(id) ?? providers.track(id);
+    },
     musicLyrics: providers.lyrics,
-    async musicStream(id, _encrypted, persist = true, track, quality: AudioQuality = 'best'): Promise<Stream> {
-        const state = await storage.snapshot();
-        const save = !!state.songs[id]?.file || (persist && !!state.songs[id]);
-        // Search-only/preloaded tracks use disposable cache storage, while
-        // library tracks are kept offline just as they are on desktop.
-        const stored = await download(id, track, save, quality);
-        const uri = await Filesystem.getUri({ directory: stored.directory, path: stored.file! });
-        return { data: new Uint8Array(), url: Capacitor.convertFileSrc(uri.uri), nativeUri: uri.uri, mimetype: stored.mimetype!, savedToDisk: stored.directory === Directory.Data };
+    async musicPreparePlayback(id, quality) {
+        if (!/^yt:[\w-]{11}$/.test(id) || !isAudioQuality(quality) || (await storage.song(id))?.file || await cachedAudio(id, quality)) return;
+        await providers.prepareAudio(id);
+    },
+    async musicStream(id, _encrypted, persist = true, track, quality: AudioQuality = 'best', progressive = false): Promise<Stream> {
+        const indexed = await storage.song(id);
+        const save = !!indexed?.file || (persist && !!indexed);
+        let earlyUri: string | undefined;
+        let onPlayable: ((uri: string, mimetype: string) => void) | undefined;
+        const opening = isAndroid && progressive && !indexed?.file && id.startsWith('yt:') ? new Promise<Stream>((resolve) => {
+            onPlayable = (uri, mimetype) => {
+                if (earlyUri) return;
+                earlyUri = uri;
+                resolve({ data: new Uint8Array(), nativeUri: uri, url: uri, mimetype });
+            };
+        }) : null;
+
+        const completed = download(id, track, save, quality, onPlayable).then(async (stored) => {
+            const { uri } = await Filesystem.getUri({ directory: stored.directory, path: stored.file! });
+            const stream = { data: new Uint8Array(), url: Capacitor.convertFileSrc(uri), nativeUri: uri, mimetype: stored.mimetype!, savedToDisk: stored.directory === Directory.Data };
+            if (earlyUri) {
+                const { cache } = await import('../state/player.svelte');
+                const record = cache.get(id);
+                if (record?.stream.nativeUri === earlyUri) record.stream = stream;
+                if (stream.savedToDisk) (await import('../state/library.svelte')).libraryState.markDownloaded(id, stored.song);
+            }
+            return stream;
+        });
+        return opening ? Promise.race([opening, completed]) : completed;
     },
     async musicDownloadSong(track, id, quality: AudioQuality = 'best') {
         if (!track && !id) throw new Error('Choose a song to download.');
@@ -313,6 +393,19 @@ export const androidClient: Routes = {
         if (!trimmed) throw new Error('Enter a playlist name.');
         return storage.edit((state) => {
             const playlist = { id: `${crypto.randomUUID()}.m3u8`, name: trimmed, tracks: [], createdAt: Date.now() };
+            state.playlists.push(playlist);
+            return playlist;
+        });
+    },
+    async musicPlaylistSave(name, tracks) {
+        return storage.edit((state) => {
+            const items = [...new Map(tracks.map((track) => [track.id, track])).values()];
+            if (!items.length) throw new Error('Choose tracks to save to the playlist.');
+            const saved = items.map(({ recommendation: _reason, ...track }) => {
+                state.songs[track.id] ??= { song: { ...track, isDownloaded: false } };
+                return state.songs[track.id].song;
+            });
+            const playlist = { id: `${crypto.randomUUID()}.m3u8`, name: name.trim() || 'Untitled playlist', tracks: saved, createdAt: Date.now() };
             state.playlists.push(playlist);
             return playlist;
         });
@@ -358,10 +451,10 @@ export const androidClient: Routes = {
     async musicPlaylistUpdateThumbnail(id, thumbnail) {
         return storage.edit((state) => { const p = requirePlaylist(state, id); p.thumbnail = thumbnail; return p; });
     },
-    async musicRadio(seed, exclude = []) {
+    async musicRadio(seed, exclude = [], focused = false) {
         const data = await storage.snapshot();
         const downloaded = new Set(Object.entries(data.songs).filter(([, song]) => song.file).map(([id]) => id));
-        const songs = await providers.radio(seed, exclude, downloaded);
+        const songs = await providers.radio(seed, exclude, downloaded, focused);
         return cacheSongs(songs.map((song) => ({
             ...song,
             isDownloaded: !!data.songs[song.id]?.file,
@@ -391,6 +484,12 @@ export const androidClient: Routes = {
         }))).filter((entry) => entry !== null);
         const cached = await Filesystem.readdir({ directory: Directory.Cache, path: `${MUSIC_PATH}/audio` }).catch(() => null);
         return { audio, cacheBytes: cached?.files.reduce((sum, file) => sum + (file.size ?? 0), 0) ?? 0 };
+    },
+    async musicOfflineTracks() {
+        const { songs } = await storage.snapshot();
+        const files = (await Filesystem.readdir({ directory: Directory.Data, path: `${MUSIC_PATH}/audio` })).files;
+        const present = new Set(files.filter(({ type }) => type === 'file').map(({ name }) => `${MUSIC_PATH}/audio/${name}`));
+        return Object.values(songs).flatMap(({ song, file }) => file && present.has(file) ? [{ ...song, isDownloaded: true }] : []);
     },
     async musicRemoveDownload(id) {
         if (!/^(yt|js):/.test(id)) throw new Error('Only provider downloads can be removed here.');
@@ -422,11 +521,27 @@ export const androidClient: Routes = {
     },
     zetaExport: async (audio) => (await import('./backups')).backupRoutes.zetaExport(audio),
     zetaImport: async () => (await import('./backups')).backupRoutes.zetaImport(),
+    zetaUndoImportTime: async () => (await import('./backups')).backupRoutes.zetaUndoImportTime(),
+    zetaUndoImport: async () => (await import('./backups')).backupRoutes.zetaUndoImport(),
     muzzaExport: async () => (await import('./backups')).backupRoutes.muzzaExport(),
     muzzaImport: async () => (await import('./backups')).backupRoutes.muzzaImport(),
     muzzaExportTo: unsupported, muzzaImportFrom: unsupported,
     m3uImport: unsupported, m3uImportFrom: unsupported, spotifyPlaylistImport: unsupported,
-    spotifyPlaylistImportFrom: unsupported, youtubePlaylistImport: unsupported,
+    spotifyPlaylistImportFrom: unsupported,
+    async spotifyPlaylistImportUrl(url) {
+        const data = await storage.snapshot();
+        const downloaded = new Set(Object.values(data.songs).filter((entry) => entry.file).map(({ song }) => song.id));
+        const { name, songs, skipped } = await providers.spotifyPlaylist(url, downloaded);
+        const playlist = await androidClient.musicPlaylistSave(name, songs);
+        return { playlist, imported: playlist.tracks.length, skipped };
+    },
+    async youtubePlaylistImport(url) {
+        const { songs } = await storage.snapshot();
+        const downloaded = new Set(Object.values(songs).filter(({ file }) => file).map(({ song }) => song.id));
+        const { name, songs: tracks, skipped } = await providers.youtubePlaylist(url, downloaded);
+        const playlist = await androidClient.musicPlaylistSave(name, tracks);
+        return { playlist, imported: tracks.length, skipped };
+    },
     async statsRecordEvent(songId, playTimeMs, timestamp = Date.now(), name) {
         if (!songId || !Number.isFinite(playTimeMs) || playTimeMs < 1000) return;
         await storage.edit((state) => {
@@ -449,7 +564,9 @@ export const androidClient: Routes = {
     mprisUpdate: noop, clearRPC: noop, async setRPC() { return null; }, async rpcArtwork() { return ''; },
     airplayAvailable: () => false,
     airplayState: () => ({ active: false, status: 'paused' as const, external: false, position: 0, duration: 0, volume: 1, loaded: false }),
-    airplayLoad: unsupported, airplayShare: unsupported, airplayTransport: unsupported, airplayShowPicker: unsupported, airplayStop: unsupported,
+    airplayLoad: unsupported, airplayShare: unsupported, airplayShareStream: unsupported, airplayTransport: unsupported, airplayShowPicker: unsupported, airplayStop: unsupported,
+    async windowSetMinimizeToTray() { return false; },
+    async windowTakeTrackLink() { return null; },
     windowMinimize: noop, async windowMaximizeToggle() { return false; }, async windowIsMaximized() { return false; },
     windowClose: noop, windowResizeStart: noop, windowResizeMove: noop, windowResizeEnd: noop,
 };

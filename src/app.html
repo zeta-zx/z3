@@ -16,7 +16,9 @@
 			// right.
 			document.documentElement.dataset.os = /Android/.test(navigator.userAgent)
 				? "android"
-				: /Mac|iPhone|iPad/.test(navigator.userAgent)
+				: /iPhone|iPad|iPod/.test(navigator.userAgent) || (/Mac/.test(navigator.userAgent) && navigator.maxTouchPoints > 1)
+				? "ios"
+				: /Mac/.test(navigator.userAgent)
 				? "mac"
 				: /Windows/.test(navigator.userAgent)
 					? "win"

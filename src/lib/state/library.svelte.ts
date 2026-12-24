@@ -2,7 +2,7 @@ import { browser } from "$app/environment";
 import { client } from "$lib/ephaptic";
 import type { Playlist, Song } from "$lib/schema";
 import { toasts } from "$lib/state/toast.svelte";
-import { isAndroid } from '$lib/platform';
+import { isMobile } from '$lib/platform';
 import { findLocalTrackMatch } from '$lib/local-track-match';
 import { getDownloadQuality } from '$lib/audio-quality';
 import { bestThumbnailUrl } from '$lib/utils';
@@ -286,6 +286,12 @@ class LibraryStore {
         }
     }
 
+    async savePlaylist(name: string, tracks: Song[]): Promise<Playlist> {
+        const playlist = await client.musicPlaylistSave(name, $state.snapshot(tracks) as Song[]);
+        this.playlists = [...this.playlists, playlist];
+        return playlist;
+    }
+
     async renamePlaylist(playlistId: string, name: string) {
         try {
             const updated = await client.musicPlaylistRename(playlistId, name);
@@ -348,7 +354,7 @@ class LibraryStore {
             changed = true;
             return { ...p, tracks: p.tracks.map((t) => (t.id === trackId ? { ...t, isDownloaded: true } : t)) };
         });
-        if (isAndroid && track) {
+        if (isMobile && track) {
             const downloads = next.find((p) => p.id === 'downloads');
             if (downloads && !downloads.tracks.some((t) => t.id === trackId)) {
                 next = next.map((p) => p.id === 'downloads' ? { ...p, tracks: [...p.tracks, { ...track, isDownloaded: true }] } : p);

@@ -3,9 +3,11 @@
      * macOS-only AirPlay control. Same icon button as the rest of the player;
      * hidden everywhere else, because the system picker doesn't exist there.
      */
-    import { airplay, airplaySupported, openAirPlayPicker } from "$lib/state/airplay.svelte";
+    import { airplay, airplaySupported, canShareAudio, openAirPlayPicker } from "$lib/state/airplay.svelte";
 
-    let { disabled = false }: { disabled?: boolean } = $props();
+    import { playerState } from "$lib/state/player.svelte";
+
+    const disabled = $derived(!canShareAudio(playerState.stream));
     const mac = airplaySupported();
 </script>
 

@@ -3,8 +3,16 @@ import { client } from "$lib/ephaptic";
 import type { Artist, CollectionSummary, MusicProvider, Song } from "$lib/schema";
 import { libraryState } from "$lib/state/library.svelte";
 import { searchSavedSongs } from "$lib/saved-song-search";
+import { requestCache } from "$lib/request-cache";
 
 const RECENT_KEY = "zeta:recent-searches";
+const songs = requestCache<string, Song[]>(90_000);
+const suggestions = requestCache<string, string[]>(90_000);
+const queryKey = (q: string) => q.trim().replace(/\s+/g, " ").toLowerCase();
+export const searchSongs = (q: string, provider: MusicProvider) =>
+    songs(`${provider}:${queryKey(q)}`, () => client.musicSearch(q, provider));
+export const searchSuggestions = (q: string) =>
+    suggestions(queryKey(q), () => client.musicSearchSuggestions(q));
 
 /** Search state lives outside the page so results survive navigation. */
 class SearchStore {
@@ -48,10 +56,15 @@ class SearchStore {
         this.query = q;
         this.error = "";
         this.offline = false;
+        this.results = [];
+        this.artists = [];
+        this.albums = [];
+        this.playlists = [];
         this.videos = [];
         this.videosError = "";
         this.videosLoading = false;
         this.loading = true;
+        this.lastQuery = q;
         const seq = ++this.seq;
         const provider = $state.snapshot(this.provider);
         if (browser && !navigator.onLine) {
@@ -59,38 +72,14 @@ class SearchStore {
             this.showSaved(q);
             return;
         }
+        // Extras can arrive later. Never block playing a song on a playlist,
+        // artist, or video shelf.
         try {
-            const [results, extras] = await Promise.all([
-                client.musicSearch(q, provider),
-                client.musicSearchExtras(q, provider).catch(() => ({ artists: [], albums: [], playlists: [] })),
-            ]);
-            if (seq !== this.seq) return; // a newer search superseded this one
-            let playlists = extras.playlists;
-            let albums = extras.albums;
-            if (provider === "yt" && (playlists.length < 8 || albums.length < 6)) {
-                const playlistFallbacks = playlists.length < 8
-                    ? Promise.allSettled([
-                        client.musicSearchPlaylists(`Top 100 ${q}`, provider),
-                        client.musicSearchPlaylists(`Best ${q} songs playlist`, provider),
-                    ])
-                    : Promise.resolve([]);
-                const albumFallback = albums.length < 6
-                    ? client.musicSearchAlbums(`${q} albums`, provider).catch(() => [])
-                    : Promise.resolve([]);
-                const [fallbacks, albumMatches] = await Promise.all([playlistFallbacks, albumFallback]);
-                playlists = [
-                    ...playlists,
-                    ...fallbacks.flatMap((result) => result.status === "fulfilled" ? result.value : []),
-                ];
-                albums = [...albums, ...albumMatches];
-                if (seq !== this.seq) return;
-            }
-            this.offline = false;
+            const primary = searchSongs(q, provider);
+            void this.loadExtras(q, provider, seq);
+            const results = await primary;
+            if (seq !== this.seq) return;
             this.results = results;
-            this.artists = extras.artists;
-            this.albums = [...new Map(albums.map((album) => [album.id, album])).values()].slice(0, 12);
-            this.playlists = [...new Map(playlists.map((playlist) => [playlist.id, playlist])).values()].slice(0, 12);
-            this.lastQuery = q;
             this.remember(q);
             if (provider === "yt") void this.loadVideos(q, seq);
         } catch (err: any) {
@@ -115,6 +104,16 @@ class SearchStore {
         this.videos = [];
         this.lastQuery = q;
         this.remember(q);
+    }
+
+    private async loadExtras(query: string, provider: MusicProvider, seq: number) {
+        try {
+            const extras = await client.musicSearchExtras(query, provider);
+            if (seq !== this.seq || this.offline) return;
+            this.artists = extras.artists;
+            this.albums = [...new Map(extras.albums.map((album) => [album.id, album])).values()].slice(0, 12);
+            this.playlists = [...new Map(extras.playlists.map((list) => [list.id, list])).values()].slice(0, 12);
+        } catch { /* Song search still works when an optional shelf is unavailable. */ }
     }
 
     private async loadVideos(query: string, seq: number) {

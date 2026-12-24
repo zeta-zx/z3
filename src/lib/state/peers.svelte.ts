@@ -1,3 +1,4 @@
+import { deviceTransfers } from './device-transfer.svelte';
 import { client } from '$lib/ephaptic';
 import { DISCOVERY_PORT, INVITE_LIFETIME, makeNearbyInvite, openNearbyAnswer, readNearbyInvite, sealNearbyAnswer } from '$lib/nearby-pairing';
 import { createPeer, decodeSignal, acceptPeer, sendPeerBytes, type PeerMode } from '$lib/peer-connection';
@@ -9,13 +10,14 @@ import { settingsState } from './settings.svelte';
 import { ui } from './ui.svelte';
 import { toasts } from './toast.svelte';
 import { BACKUP_AUDIO_LIMIT_MESSAGE, MAX_BACKUP_BYTES } from '$lib/zeta-backup';
+import { acceptsWayshipOffer, carriesPeerPlayback, readWayshipOfferMode, type WayshipLinkMode } from '$lib/wayship-recovery';
 import type { Song } from '$lib/schema';
 
 type Command = 'toggle' | 'next' | 'previous' | 'seek' | 'volume';
 type RemotePlayback = { song: Song | null; paused: boolean; position: number; duration: number; volume: number; queue: string[] };
 type Link = {
     id: string;
-    mode: PeerMode;
+    mode: WayshipLinkMode;
     peer: RTCPeerConnection;
     channel?: RTCDataChannel;
     host: boolean;
@@ -117,7 +119,7 @@ class Peers {
     private startBroadcast() {
         if (this.timer) return;
         this.timer = setInterval(() => {
-            const hosts = this.links.filter((link) => link.host && link.connected && link.mode !== 'backup');
+            const hosts = this.links.filter((link) => link.host && link.connected && carriesPeerPlayback(link.mode));
             if (!hosts.length) return;
             for (const link of hosts) this.sendPlayback(link);
         }, 1200);
@@ -170,7 +172,7 @@ class Peers {
                 // The host sends first. The joining device replies after it
                 // has imported that transfer, avoiding two binary streams
                 // colliding on the same ordered data channel.
-                if (link.host) void this.syncLibrary(link.id, true).catch(() => {});
+                if (link.host) void this.syncLibrary(link.id, link.mode !== 'sync').catch(() => {});
             }
         };
         channel.onclose = () => { this.log('data channel closed', { id: link.id }); this.disconnect(link.id); };
@@ -293,20 +295,15 @@ class Peers {
     async connectWayshipPeer(
         remotePeerId: string,
         deviceName: string,
-        mode: PeerMode,
+        mode: WayshipLinkMode,
         iceServers: RTCIceServer[],
         sendSignal: (toPeer: string, kind: 'offer' | 'answer' | 'ice' | 'data', payload: unknown) => Promise<void>,
         backupAudio?: boolean,
-        localPeerId?: string,
     ) {
         const existing = this.links.find((l) => l.wayshipPeerId === remotePeerId);
         if (existing) {
-            existing.mode = mode;
-            if (existing.connected) {
-                if (mode === 'backup') void this.sendBackup(existing.id).catch((err) => toasts.error(err));
-                else void this.syncLibrary(existing.id, true);
-                return;
-            }
+            if (existing.connected && mode === 'backup') return this.sendBackup(existing.id, backupAudio);
+            if (mode === 'sync' || (existing.connected && existing.mode === mode)) return;
             this.disconnect(existing.id);
         }
         const id = `wayship:${remotePeerId}`;
@@ -318,9 +315,9 @@ class Peers {
         this.links.push(link);
         this.attach(link, channel);
         link.connectTimeout = setTimeout(() => {
-            if (!link.connected && this.links.some((item) => item.id === id)) {
+            if (!link.connected && this.links.some((item) => item.peer === peer)) {
                 this.disconnect(id);
-                toasts.error('Wayship could not establish a direct device connection. Try Connect again.');
+                if (mode !== 'sync') toasts.error('Wayship could not establish a direct device connection. Try again.');
             }
         }, 20_000);
         this.startBroadcast();
@@ -333,13 +330,15 @@ class Peers {
         peer.onsignalingstatechange = () => this.log('signaling state', { id, state: peer.signalingState });
         peer.onconnectionstatechange = () => {
             this.log('peer connection state', { id, state: peer.connectionState });
-            if (peer.connectionState === 'failed') this.disconnect(id);
+            if (peer.connectionState === 'failed' && this.links.some((item) => item.peer === peer)) this.disconnect(id);
         };
 
         const offer = await peer.createOffer();
         await peer.setLocalDescription(offer);
         await this.waitForIceGathering(peer);
-        await sendSignal(remotePeerId, 'offer', { sdp: peer.localDescription?.sdp, mode });
+        if (this.links.some((item) => item.peer === peer)) {
+            await sendSignal(remotePeerId, 'offer', { sdp: peer.localDescription?.sdp, mode, userInitiated: mode !== 'sync' });
+        }
     }
 
     async handleWayshipSignal(
@@ -354,22 +353,20 @@ class Peers {
         const id = `wayship:${remotePeerId}`;
         if (kind !== 'ice') this.log('signal handling', { id, kind, hasPayload: !!payload });
         if (kind === 'offer' && payload && typeof payload.sdp === 'string') {
+            const mode = readWayshipOfferMode(payload);
+            if (!mode) return;
             const existing = this.links.find((l) => l.id === id);
-            // If both devices were clicked at once, keep one deterministic
-            // offer instead of letting the two SDP negotiations collide.
-            if (existing?.host && localPeerId && localPeerId < remotePeerId) return;
+            if (existing && !acceptsWayshipOffer(mode, existing, localPeerId, remotePeerId)) return;
             if (existing) this.disconnect(id);
-            this.pendingIce.delete(id);
-            const mode: PeerMode = ['backup', 'remote', 'party'].includes(payload.mode) ? payload.mode : 'remote';
             const peer = new RTCPeerConnection({ iceServers });
             this.log('peer created for offer', { id, remotePeerId, iceServers: iceServers.map((server) => server.urls) });
             const link: Link = { id, mode, peer, host: false, connected: false, wayshipPeerId: remotePeerId, deviceName };
             this.links.push(link);
             this.startBroadcast();
             link.connectTimeout = setTimeout(() => {
-                if (!link.connected && this.links.some((item) => item.id === id)) {
+                if (!link.connected && this.links.some((item) => item.peer === peer)) {
                     this.disconnect(id);
-                    toasts.error('Wayship could not establish a direct device connection. Try Connect again.');
+                    if (mode !== 'sync') toasts.error('Wayship could not establish a direct device connection. Try again.');
                 }
             }, 20_000);
 
@@ -382,7 +379,7 @@ class Peers {
             peer.onsignalingstatechange = () => this.log('signaling state', { id, state: peer.signalingState });
             peer.onconnectionstatechange = () => {
                 this.log('peer connection state', { id, state: peer.connectionState });
-                if (peer.connectionState === 'failed') this.disconnect(id);
+                if (peer.connectionState === 'failed' && this.links.some((item) => item.peer === peer)) this.disconnect(id);
             };
 
             await peer.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
@@ -390,7 +387,9 @@ class Peers {
             const answer = await peer.createAnswer();
             await peer.setLocalDescription(answer);
             await this.waitForIceGathering(peer);
-            await sendSignal(remotePeerId, 'answer', { sdp: peer.localDescription?.sdp, mode });
+            if (this.links.some((item) => item.peer === peer)) {
+                await sendSignal(remotePeerId, 'answer', { sdp: peer.localDescription?.sdp, mode });
+            }
             return;
         }
         const link = this.links.find((l) => l.id === id);
@@ -402,7 +401,7 @@ class Peers {
             }
             return;
         }
-        if (kind === 'answer' && payload && typeof payload.sdp === 'string') {
+        if (kind === 'answer' && payload?.mode === link.mode && typeof payload.sdp === 'string') {
             if (link.peer.signalingState === 'have-local-offer') {
                 await link.peer.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
                 await this.flushIce(id, link.peer);
@@ -421,18 +420,18 @@ class Peers {
     disconnect(id: string) {
         const link = this.links.find((item) => item.id === id);
         if (!link) return;
-        // A Wayship remote session represents one shared playback timeline.
-        // If its transport disappears, stop locally rather than letting the
-        // two devices continue on unrelated tracks and timestamps.
-        if (link.wayshipPeerId && link.mode === 'remote') {
+        // A guest playing the host's timeline must pause when that timeline
+        // stops arriving. The device that owns playback can keep playing.
+        if (link.wayshipPeerId && link.mode === 'remote' && !link.host && this.following) {
             playerState.paused = true;
         }
+        deviceTransfers.disconnect(id);
         this.closeListener(id);
         this.links = this.links.filter((item) => item.id !== id);
         this.pendingIce.delete(id);
         if (link.connectTimeout) clearTimeout(link.connectTimeout);
         if (this.pending?.id === id) this.pending = null;
-        if (!link.host) { this.remote = null; this.following = false; }
+        if (!link.host && carriesPeerPlayback(link.mode)) { this.remote = null; this.following = false; }
         if (this.incoming?.id === id) { this.incoming = null; this.progress = null; }
         if (!this.links.length) { clearInterval(this.timer); this.timer = undefined; }
         if (!this.links.length) { clearInterval(this.librarySyncTimer); this.librarySyncTimer = undefined; }
@@ -440,16 +439,20 @@ class Peers {
         link.peer.close();
     }
 
-    async sendBackup(id: string) {
-        const link = this.links.find((item) => item.id === id && item.host && item.mode === 'backup');
-        if (!link?.connected || !link.channel || this.progress !== null) return;
+    async sendBackup(id: string, includeAudio?: boolean) {
+        const link = this.links.find((item) => item.id === id && (item.wayshipPeerId || (item.host && item.mode === 'backup')));
+        if (!link?.connected || !link.channel) throw new Error('The receiving device is disconnected.');
+        if (this.progress !== null || this.syncing.has(id) || this.incoming) {
+            throw new Error('Wait for the current library transfer to finish before sending another backup.');
+        }
+        const withAudio = includeAudio ?? link.backupAudio ?? true;
         this.progress = 0;
         try {
             let backup;
             try {
-                backup = await client.zetaBackupBytes(link.backupAudio ?? true);
+                backup = await client.zetaBackupBytes(withAudio);
             } catch (error) {
-                if (link.backupAudio === false || !String(error).includes(BACKUP_AUDIO_LIMIT_MESSAGE)) throw error;
+                if (!withAudio || !String(error).includes(BACKUP_AUDIO_LIMIT_MESSAGE)) throw error;
                 const sendLibrary = await ui.confirm('Send a library-only backup?', {
                     message: 'The offline audio exceeds 512 MiB. Your songs, playlists, favourites, and listening history can still be transferred.',
                     confirmLabel: 'Send library backup',
@@ -488,7 +491,7 @@ class Peers {
     }
 
     command(command: Command, value?: number) {
-        const link = this.links.find((item) => !item.host && item.connected && item.mode !== 'backup');
+        const link = this.links.find((item) => !item.host && item.connected && carriesPeerPlayback(item.mode));
         if (link) this.send(link, { type: 'command', command, value });
     }
 
@@ -528,6 +531,12 @@ class Peers {
         if (typeof data !== 'string' || data.length > 32_000) return;
         const message = JSON.parse(data);
         if (!message || typeof message.type !== 'string') return;
+        if (message.type === 'device-transfer') {
+            if (link.wayshipPeerId && link.mode === 'sync' && this.links.some(active => active.peer === link.peer)) {
+                await deviceTransfers.receive(link, message);
+            }
+            return;
+        }
         if (message.type === 'sync-start' && !this.incoming && Number.isSafeInteger(message.size) &&
             message.size > 0 && message.size <= MAX_BACKUP_BYTES && /^[a-f0-9]{64}$/.test(message.digest)) {
             this.incoming = { id: link.id, bytes: new Uint8Array(message.size), offset: 0, digest: message.digest, silentSync: true };
@@ -544,13 +553,13 @@ class Peers {
             }
             return;
         }
-        if (link.mode === 'backup') {
-            if (link.host) return;
+        if (message.type === 'backup-start' || message.type === 'backup-end') {
+            if (!link.wayshipPeerId && (link.mode !== 'backup' || link.host)) return;
             if (message.type === 'backup-start' && !this.incoming && Number.isSafeInteger(message.size) &&
                 message.size > 0 && message.size <= MAX_BACKUP_BYTES && /^[a-f0-9]{64}$/.test(message.digest)) {
                 this.incoming = { id: link.id, bytes: new Uint8Array(message.size), offset: 0, digest: message.digest };
                 this.progress = 0;
-            } else if (message.type === 'backup-end' && this.incoming?.id === link.id) {
+            } else if (message.type === 'backup-end' && this.incoming?.id === link.id && !this.incoming.silentSync) {
                 const backup = this.incoming;
                 this.incoming = null;
                 this.progress = null;
@@ -561,6 +570,7 @@ class Peers {
             }
             return;
         }
+        if (!carriesPeerPlayback(link.mode)) return;
         if (link.host) {
             if (message.type === 'takeover') {
                 playerState.paused = true;

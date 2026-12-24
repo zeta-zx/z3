@@ -2,7 +2,7 @@
 
 Media for all.
 
-Zeta lets you listen to your playlists and **own** your music, on desktop and Android.
+Zeta lets you listen to your playlists and **own** your music, on desktop, Android, and iOS.
 
 ## Anime
 
@@ -22,7 +22,7 @@ npm run dev
 
 `npm run build` builds the Electron app and `npm run dist` packages it.
 
-If the built-in YouTube player request fails, Zeta retries playback and downloads with [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/Installation). Zeta looks on PATH and in common install locations, including `~/.local/bin`, Homebrew, WinGet, Scoop, and Chocolatey. Use a current version with its [YouTube challenge scripts and a supported JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS). Zeta enables Node.js 22+ in addition to yt-dlp's default Deno runtime. Restart Zeta after changing PATH.
+If the built-in YouTube player request fails, Zeta retries playback and downloads with [yt-dlp](https://github.com/yt-dlp/yt-dlp/wiki/Installation). The desktop app installs the latest stable yt-dlp in its own profile and checks for updates while running. It verifies the GitHub release digest before installing an update. It can also use a system yt-dlp if the automatic installation is unavailable. YouTube extraction needs a [supported JavaScript runtime](https://github.com/yt-dlp/yt-dlp/wiki/EJS). Zeta enables Node.js 22+ in addition to yt-dlp's default Deno runtime.
 
 To use your YouTube session for playback and downloads, choose a signed-in browser profile under **Settings → YouTube → Use browser cookies**. Zeta remembers the profile and asks yt-dlp to read its current cookies for each new YouTube audio request. If the browser’s cookie store is locked or yt-dlp cannot read it, you can also select a [Netscape-format YouTube cookies export](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies). **Clear cookie source** returns to built-in playback with yt-dlp as a fallback.
 
@@ -91,6 +91,20 @@ Android also has a native share sheet for song links and downloaded audio files,
 optional haptic feedback, and an option to keep the screen awake while playing.
 These preferences are available in Settings and persist across restarts.
 
+In Settings, Android can restrict YouTube audio to Wi-Fi and retry failed
+YouTube address lookups over Cloudflare DNS over HTTPS. These options do not
+guarantee that a provider is reachable on every network.
+
+## iOS
+
+Run `npm ci` and `npm run ios:sync`, then open `ios/App/App.xcodeproj` in
+Xcode on macOS. Select the App scheme and an iPhone simulator. Zeta uses
+AVPlayer for native playback and supports background audio.
+
+The Codemagic workflows in `codemagic.yaml` run a simulator smoke test with
+logs and a screenshot, or build an unsigned iPhone IPA. Installing the IPA on
+a device requires signing it separately.
+
 ## Updates and library transfers
 
 Zeta checks GitHub Releases at launch and in **Settings → Updates**. Supported
@@ -103,7 +117,10 @@ installer. Android may ask you to allow installs from Zeta first.
 **Settings → Zeta backup** saves a `.zetabackup` file on desktop or Android.
 Import it on the other device to merge songs, playlists, favourites, and listening
 history. Include downloaded audio if it fits within the 128 MiB backup limit.
-The backup excludes account credentials and browser cookies.
+The backup excludes account credentials and browser cookies. The Library
+snapshots panel keeps three daily, library-only backups on the device. You can
+also make one on demand and preview it before merging. Undo last Zeta import
+returns to the pre-import library and checks for later edits before proceeding.
 
 **Settings → Nearby devices** pairs devices on the same Wi-Fi for direct backup
 transfer, playback control, and listening parties. Scan the invitation on the
@@ -132,32 +149,42 @@ Failed listens stay in a local queue and retry at startup, when the network retu
 and once a minute. Successful delivery to one service is not repeated when the
 other service needs a retry. Now-playing updates are never put in the offline queue.
 
-Developers can configure Last.fm application credentials in an ignored `.env.local`
-using the names in `.env.example`. Build-time application credentials are included
-in the local app build; account sessions and ListenBrainz tokens are kept in private
-application settings and are not exposed by the settings-status API. Do not commit
-real credentials or distribute your own local build credentials unintentionally.
+The official release includes the Last.fm application configuration. Open
+**Settings → Scrobbling → Connect Last.fm** to authorize your account. Zeta
+keeps account sessions and ListenBrainz tokens in private settings on each device.
+Last.fm submissions and now-playing updates work without Pro with the bundled key.
+Home recommendations use Zeta's listening history and saved library.
+
+## Radio
+
+Open **Radio** and paste a station's stream link to add it. MP3, AAC and Ogg
+streams work, as do `.m3u` and `.pls` files that point to one. A station's website
+also works when its stream is at a common address. Desktop plays `http://` and
+`https://` stations. Android and iOS play `https://` stations only.
 
 ## Publishing a release
 
 The tag workflow builds Windows, macOS (Apple Silicon and Intel), Linux, and a
-signed Android APK. Set repository Actions secrets `LASTFM_API_KEY`,
-`LASTFM_API_SECRET`, `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
-`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. The first two are mapped to Vite's
-build-time variable names. Signing material is restored temporarily for the
-Android job and removed afterward.
+signed Android APK. Set the repository Actions variable `LASTFM_API_KEY` and
+the Actions secret `LASTFM_API_SECRET` for the Last.fm application. Set the
+Android signing secrets `ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`,
+`ANDROID_KEY_ALIAS`, and `ANDROID_KEY_PASSWORD`. The Android build restores
+the signing material temporarily. The workflow also accepts an existing
+`LASTFM_API_KEY` secret. Build-time Last.fm application credentials are included
+in the app bundle. Keep local values in an ignored `.env.local` file.
 
 Update `package.json`, `package-lock.json`, and Android's `versionName` together,
 increment Android's `versionCode`, and push a matching `v` tag. Release notes live
-in `releases/<tag>.md`. All packages upload into a draft; publication waits for
-all desktop assets, updater metadata/blockmaps, and the signed Android APK.
+in `releases/<tag>.md`. The workflow verifies the desktop packages, updater
+metadata, and signed Android APK before publishing the draft. The iOS build
+runs separately in Codemagic. The release verifier accepts an optional
+`Zeta-<version>-ios-unsigned.ipa` attachment.
 
 ## Checks
 
 ```sh
 npm run check
-npm run test:android
-npm run test:scrobbling
+node --experimental-strip-types --test tests/*.test.mjs
 npm run build
 npm run android:sync
 ```

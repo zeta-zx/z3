@@ -1,10 +1,12 @@
+import { isPublicTrackId } from '../../src/lib/track-links';
 import { matchesListeningFilter, type ListeningFilter } from '../../src/lib/listening-history';
 import { Innertube, Parser, Platform, type Types } from 'youtubei.js';
+import { net } from 'electron';
 import { Song as Saavn } from '@saavn-labs/sdk';
 
 import { copyFileSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
-import { rename, unlink, writeFile } from 'node:fs/promises';
+import { realpath, rename, unlink, writeFile } from 'node:fs/promises';
 import { execFile } from 'node:child_process';
 import { basename, dirname, extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
@@ -31,7 +33,9 @@ import { COVER_SCHEME, coverUrl } from '../../src/lib/covers';
 import { createVFS, type VFS } from '../lib/vfs';
 import { getConfig, saveConfig } from '../lib/config';
 import { invalidatePoToken, mintPoToken } from '../lib/potoken';
-import { downloadWithYtDlp, readYoutubeCookies } from '../lib/yt-dlp';
+import { downloadWithYtDlp, readYoutubeCookies, YoutubeCookiesError } from '../lib/yt-dlp';
+import { trustedAudioUrl, AUDIO_OPENING_BYTES } from '../lib/media-url';
+import { requestCache } from '../../src/lib/request-cache';
 import { findBrowserProfiles } from '../lib/browser-profiles';
 import { MetadataStore, embedMp4Tags, readAudioTags, type IndexRecord } from '../lib/metadata';
 import { buildMuzzaBackup, parseMuzzaBackup, readMuzzaEventsFromDb, type MuzzaEvent } from '../lib/muzza';
@@ -39,23 +43,27 @@ import {
     audioExtension, backupCounts, backupImage, backupPlaylistId, makeZetaBackup, BACKUP_AUDIO_LIMIT_MESSAGE, MAX_BACKUP_BYTES, openZetaBackup, type BackupManifest,
 } from '../../src/lib/zeta-backup';
 import { StatsStore } from '../lib/stats';
-import { comparableText, lyricsfileToLrc } from '../lib/lyricsfile';
+import { captureImportFiles, importCheckpointTime, saveImportCheckpoint, undoImportCheckpoint } from '../lib/import-checkpoint';
+import { lyricsfileToLrc } from '../lib/lyricsfile';
 import { routes as scrobbling } from '../lib/scrobbling';
 import { musicText, youtubeArtistNames, youtubeArtists } from '../../src/lib/music-metadata';
-import { parseExportifyCsv } from '../../src/lib/playlist-import';
+import { parseExportifyCsv, type ExportifyTrack } from '../../src/lib/playlist-import';
+import { fetchSpotifyPlaylist, resolveSpotifyTracks } from '../../src/lib/spotify-playlist-import';
+import { fetchYoutubePlaylist } from '../../src/lib/youtube-playlist-import';
 import { chooseAudioFormat, isAudioQuality, MAX_BITRATE_KBPS, type AudioQuality } from '../../src/lib/audio-quality';
 import {
     fetchArtistAllSongs,
     fetchArtistDetails,
     fetchCollectionDetails,
+    fetchSongRadio,
     saavnToSong,
     searchMusicAlbums,
     searchMusicExtras,
     searchMusicPlaylists,
     searchMusicSongs,
     searchMusicVideos,
-    ytSearchItems,
     ytToSong,
+    fetchTrackById,
 } from '../../src/lib/music-catalog';
 
 const DEBUG = !!process.env.ZETA_DEBUG;
@@ -142,18 +150,41 @@ async function reloadStorage(): Promise<void> {
 /*                                  youtube                                   */
 /* -------------------------------------------------------------------------- */
 
-let yt: Innertube;
-let ytReady: Promise<Innertube> | null = null;
+let youtubeCatalog: Promise<Innertube> | undefined;
+let youtubePlayer: Promise<Innertube> | undefined;
 
-async function init() {
-    await ensureStorage();
-    if (!yt) {
-        ytReady ??= Innertube.create({}).catch((err) => {
-            ytReady = null;
-            throw err;
-        });
-        yt = await ytReady;
-    }
+function fetchDeadline(input: Parameters<typeof fetch>[0], init: RequestInit | undefined, ms: number): RequestInit {
+    const deadline = AbortSignal.timeout(ms);
+    const signal = init?.signal ?? (input instanceof Request ? input.signal : undefined);
+    return { ...init, signal: signal ? AbortSignal.any([deadline, signal]) : deadline };
+}
+
+function getYoutubeCatalog() {
+    // Search and discovery can run even when the player script is unavailable.
+    return youtubeCatalog ??= Innertube.create({
+        retrieve_player: false,
+        fetch: (input, init) => fetch(input, fetchDeadline(input, init, 6500)),
+    }).catch((error) => {
+        youtubeCatalog = undefined;
+        throw error;
+    });
+}
+
+async function getYoutubeMusic() { return (await getYoutubeCatalog()).music; }
+
+const fetchYoutubePlayer: typeof fetch = (input, init) => {
+    const url = input instanceof Request ? input.url : String(input);
+    const request = fetchDeadline(input, init, 8000);
+    // This public response can exceed the backend's Node header limit.
+    if (url === 'https://www.youtube.com/iframe_api') return net.fetch(url, request);
+    return fetch(input, request);
+};
+
+function getYoutubePlayer() {
+    return youtubePlayer ??= Innertube.create({ fetch: fetchYoutubePlayer }).catch((error) => {
+        youtubePlayer = undefined;
+        throw error;
+    });
 }
 
 Platform.shim.eval = async (data: Types.BuildScriptResult) => new Function(data.output)();
@@ -206,6 +237,7 @@ const YT_STREAM_CHUNK = 5 * 1024 * 1024;
 async function streamRangedUrl(url: string, contentLength: number): Promise<ReadableStream<Uint8Array>> {
     const firstEnd = Math.min(YT_STREAM_CHUNK - 1, contentLength - 1);
     const firstResponse = await fetch(url, {
+        signal: AbortSignal.timeout(22_000),
         headers: {
             Range: `bytes=0-${firstEnd}`,
             Origin: 'https://music.youtube.com',
@@ -231,6 +263,7 @@ async function streamRangedUrl(url: string, contentLength: number): Promise<Read
             }
             const end = Math.min(position + YT_STREAM_CHUNK - 1, contentLength - 1);
             const res = await fetch(url, {
+                signal: AbortSignal.timeout(22_000),
                 headers: {
                     Range: `bytes=${position}-${end}`,
                     Origin: 'https://music.youtube.com',
@@ -266,7 +299,11 @@ async function streamRangedUrl(url: string, contentLength: number): Promise<Read
  * `.m4a` — a mislabelled container that won't play everywhere and that TagLib
  * can't tag. We ask for `mp4` first and only fall back to any container.
  */
-async function downloadYtAudio(videoId: string, quality: AudioQuality = 'best'): Promise<ReadableStream<Uint8Array>> {
+type ResolvedAudio = { url: string; mimetype: string; mediaLength: number; opening: Uint8Array };
+type NativeAudio = { body: ReadableStream<Uint8Array> } | ResolvedAudio;
+class BufferedAudioRequired extends Error {}
+
+async function downloadYtAudio(yt: Innertube, videoId: string, quality: AudioQuality = 'best', progressive = false): Promise<NativeAudio> {
     // Prefer YouTube Music's client (clean audio-only formats), then plain web.
     const clients: Array<'YTMUSIC' | 'WEB'> = ['YTMUSIC', 'WEB'];
     const formatAttempts: Array<Record<string, unknown>> = [
@@ -276,6 +313,7 @@ async function downloadYtAudio(videoId: string, quality: AudioQuality = 'best'):
 
     const pot = await mintPoToken(videoId);
     let lastErr: any;
+    let needsBuffer = false;
 
     for (const client of clients) {
         let info;
@@ -314,23 +352,46 @@ async function downloadYtAudio(videoId: string, quality: AudioQuality = 'best'):
             }
         }
 
-        for (const format of attempts) {
+        // Many formats fail together when the player session is blocked.
+        // Try the best alternatives without delaying the downloader fallback.
+        for (const format of attempts.slice(0, 2)) {
             try {
                 if (!format.url && !format.signature_cipher && !format.cipher) continue;
                 const url = `${await format.decipher(yt.session.player)}&pot=${pot}`;
+                const mimetype = format.mime_type.split(';')[0];
+                if (progressive && trustedAudioUrl(url, mimetype)) {
+                    const response = await fetch(url, {
+                        redirect: 'error', signal: AbortSignal.timeout(6500),
+                        headers: { Range: `bytes=0-${AUDIO_OPENING_BYTES - 1}`, Origin: 'https://music.youtube.com', Referer: 'https://music.youtube.com/' },
+                    });
+                    const match = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') || '');
+                    const size = Number(match?.[2]);
+                    const count = Math.min(size, AUDIO_OPENING_BYTES);
+                    if (response.status !== 206 || !Number.isSafeInteger(size) || size < 1 || Number(match?.[1]) !== count - 1
+                        || Number(response.headers.get('content-length')) !== count) {
+                        await response.body?.cancel();
+                        if (response.ok) needsBuffer = true;
+                        throw new Error('The source could not serve the opening audio range.');
+                    }
+                    const opening = new Uint8Array(await response.arrayBuffer());
+                    if (opening.length !== count) throw new Error('Incomplete opening audio range.');
+                    return { url, mimetype, mediaLength: size, opening };
+                }
+                if (progressive) { needsBuffer = true; continue; }
                 const contentLength = Number(format.content_length) || 0;
                 if (!contentLength) {
                     // Without a known length we can't page ranges; fetch whole.
-                    const res = await fetch(`${url}`);
+                    const res = await fetch(`${url}`, { signal: AbortSignal.timeout(22_000) });
                     if (!res.ok || !res.body) throw new Error(`YouTube stream returned ${res.status}`);
-                    return res.body;
+                    return { body: res.body };
                 }
-                return await streamRangedUrl(url, contentLength);
+                return { body: await streamRangedUrl(url, contentLength) };
             } catch (err: any) {
                 lastErr = err;
             }
         }
     }
+    if (needsBuffer) throw new BufferedAudioRequired('This source needs buffered playback.');
     throw lastErr ?? new Error(`YouTube did not provide a decipherable audio format for ${videoId}`);
 }
 
@@ -345,29 +406,63 @@ async function webStreamToBuffer(stream: ReadableStream<Uint8Array>): Promise<Bu
     return Buffer.concat(chunks);
 }
 
-async function fetchYoutubeAudio(videoId: string, quality: AudioQuality): Promise<Buffer> {
-    const { youtubeCookiesFile, youtubeBrowserProfileId } = getConfig();
-    if (youtubeBrowserProfileId) {
-        const profile = (await findBrowserProfiles()).find(({ id }) => id === youtubeBrowserProfileId);
-        if (!profile) throw new Error('The selected browser profile is unavailable. Choose a profile or cookies file in Settings.');
-        return downloadWithYtDlp(videoId, quality, { cookiesFile: null, browserProfile: profile.ytDlpSource });
-    }
-    if (youtubeCookiesFile) return downloadWithYtDlp(videoId, quality, { cookiesFile: youtubeCookiesFile });
+// A settled search and a click on the same result share one bounded opening request.
+const cachedOpening = requestCache<string, ResolvedAudio>(90_000, 4);
+function audioOpening(videoId: string, quality: AudioQuality) {
+    return cachedOpening(`${quality}:${videoId}`, async () => {
+        const result = await downloadYtAudio(await getYoutubePlayer(), videoId, quality, true);
+        if (!('opening' in result)) throw new Error('No progressive audio available.');
+        return result;
+    });
+}
 
+let preferDownloaderUntil = 0;
+
+async function fetchYoutubeAudio(videoId: string, quality: AudioQuality): Promise<Buffer>;
+async function fetchYoutubeAudio(videoId: string, quality: AudioQuality, progressive: boolean): Promise<Buffer | ResolvedAudio>;
+async function fetchYoutubeAudio(videoId: string, quality: AudioQuality, progressive = false): Promise<Buffer | ResolvedAudio> {
+    const { youtubeCookiesFile, youtubeBrowserProfileId } = getConfig();
+    const downloadAsGuest = () => downloadWithYtDlp(videoId, quality, { cookiesFile: null });
+    let cookieError: YoutubeCookiesError | undefined;
+    let downloaderError: unknown;
     try {
-        await init();
-        return await webStreamToBuffer(await downloadYtAudio(videoId, quality));
-    } catch {
-        // Refresh the BotGuard minter and Innertube session once before falling back to yt-dlp.
-        try {
-            invalidatePoToken();
-            ytReady = null;
-            yt = await (ytReady = Innertube.create({}));
-            return await webStreamToBuffer(await downloadYtAudio(videoId, quality));
-        } catch {
-            /* fall through to yt-dlp */
+        if (youtubeBrowserProfileId) {
+            const profile = (await findBrowserProfiles()).find(({ id }) => id === youtubeBrowserProfileId);
+            if (!profile) throw new YoutubeCookiesError('The selected browser profile is unavailable. Choose a profile or cookies file in Settings.');
+            return await downloadWithYtDlp(videoId, quality, { cookiesFile: null, browserProfile: profile.ytDlpSource });
         }
-        return downloadWithYtDlp(videoId, quality, { cookiesFile: null });
+        if (youtubeCookiesFile) return await downloadWithYtDlp(videoId, quality, { cookiesFile: youtubeCookiesFile });
+    } catch (error) {
+        if (!(error instanceof YoutubeCookiesError)) throw error;
+        cookieError = error;
+        // A stale or locked cookie source must not block public tracks.
+        try { return await downloadAsGuest(); }
+        catch { /* Try the built-in player before reporting the cookie error. */ }
+    }
+
+    if (!cookieError && Date.now() < preferDownloaderUntil) {
+        try { return await downloadAsGuest(); }
+        catch (error) { downloaderError = error; preferDownloaderUntil = 0; }
+    }
+    const session = getYoutubePlayer();
+    try {
+        await session;
+        if (progressive && !cookieError) {
+            try { return await audioOpening(videoId, quality); }
+            catch (error) { if (!(error instanceof BufferedAudioRequired)) throw error; }
+        }
+        const native = await downloadYtAudio(await session, videoId, quality);
+        return 'body' in native ? await webStreamToBuffer(native.body) : native;
+    } catch {
+        // Reset for the next attempt, but don't make this track wait for the
+        // entire native path twice before trying the downloader.
+        invalidatePoToken();
+        if (youtubePlayer === session) youtubePlayer = undefined;
+        if (cookieError) throw cookieError;
+        if (downloaderError) throw downloaderError;
+        const audio = await downloadAsGuest();
+        preferDownloaderUntil = Date.now() + 5 * 60_000;
+        return audio;
     }
 }
 
@@ -1062,6 +1157,12 @@ async function fetchSyncedLyricsPython(query: string): Promise<string | null> {
 /*                                   routes                                   */
 /* -------------------------------------------------------------------------- */
 
+async function matchSpotifyTracks(tracks: ExportifyTrack[]) {
+    await ensureStorage();
+    const downloaded = new Set((await metadata.all()).filter(({ file }) => file).map(({ id }) => id));
+    return resolveSpotifyTracks(tracks, (query) => searchMusicSongs(getYoutubeMusic, downloaded, query, 'yt'));
+}
+
 export const routes = {
     ...scrobbling,
     /**
@@ -1099,29 +1200,35 @@ export const routes = {
     },
 
     async musicSearchSuggestions(query: string): Promise<string[]> {
-        await init();
-        const sections = await yt.music.getSearchSuggestions(query);
+        const sections = await (await getYoutubeMusic()).getSearchSuggestions(query);
         return (sections?.[0]?.contents ?? [])
             .map((s: any) => s?.suggestion?.text)
             .filter((t: unknown): t is string => typeof t === 'string' && !!t);
     },
 
+    async musicTrack(id: string): Promise<Song> {
+        if (!isPublicTrackId(id)) throw new Error('Invalid Zeta track link.');
+        await ensureStorage();
+        const record = await metadata.get(id);
+        if (record) return MetadataStore.toSong(record);
+        return fetchTrackById(id, async (videoId) => (await getYoutubeCatalog()).getBasicInfo(videoId, { client: 'YTMUSIC' }));
+    },
+
     async musicSearch(query: string, provider: MusicProvider): Promise<Song[]> {
         await ensureStorage();
         const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        return searchMusicSongs(async () => (await init(), yt.music), downloaded, query, provider);
+        return searchMusicSongs(getYoutubeMusic, downloaded, query, provider);
     },
 
-    async musicVideoStream(videoId: string): Promise<VideoStreamInfo> {
+    async musicVideoStream(videoId: string, quality: 'auto' | 'high' = 'high'): Promise<VideoStreamInfo> {
         if (!/^[\w-]{11}$/.test(videoId)) throw new Error('Invalid YouTube video ID.');
-        await init();
+        const yt = await getYoutubePlayer();
         const pot = await mintPoToken(videoId);
         const info = await yt.getInfo(videoId, { client: 'YTMUSIC' }).catch(() => yt.getBasicInfo(videoId, { client: 'YTMUSIC' }));
         const adaptive = info.streaming_data?.adaptive_formats ?? [];
         const muxed = info.streaming_data?.formats ?? [];
 
-        // Prefer VP9 WebM (decoded natively by every Chromium/Electron build) up to 1080p,
-        // then H.264 MP4 adaptive, then progressive MP4.
+        // Prefer a single audio/video stream. Fall back to adaptive video up to 1080p.
         const vp9 = adaptive
             .filter((f: any) => f.has_video && !f.has_audio && f.mime_type?.includes('video/webm') && (f.height ?? 0) <= 1080)
             .sort((a: any, b: any) => (b.height ?? 0) - (a.height ?? 0) || (b.bitrate ?? 0) - (a.bitrate ?? 0));
@@ -1132,7 +1239,9 @@ export const routes = {
             .filter((f: any) => f.has_video && f.has_audio)
             .sort((a: any, b: any) => (b.height ?? 0) - (a.height ?? 0));
 
-        const videoFmt = vp9[0] ?? mp4Video[0] ?? progVideo[0];
+        const adaptiveVideo = (mp4Video[0]?.height ?? 0) > (vp9[0]?.height ?? 0) ? mp4Video[0] : vp9[0] ?? mp4Video[0];
+        const videoFmt = quality === 'high' && (adaptiveVideo?.height ?? 0) > (progVideo[0]?.height ?? 0)
+            ? adaptiveVideo : progVideo[0] ?? adaptiveVideo;
         if (!videoFmt) throw new Error('No playable video stream was found for this song.');
 
         const videoUrl = `${await videoFmt.decipher(yt.session.player)}&pot=${encodeURIComponent(pot)}`;
@@ -1158,39 +1267,39 @@ export const routes = {
     },
 
     async musicSearchExtras(query: string, provider: MusicProvider): Promise<SearchExtras> {
-        return searchMusicExtras(async () => (await init(), yt.music), query, provider);
+        return searchMusicExtras(getYoutubeMusic, query, provider);
     },
 
     async musicSearchPlaylists(query: string, provider: MusicProvider) {
-        return searchMusicPlaylists(async () => (await init(), yt.music), query, provider);
+        return searchMusicPlaylists(getYoutubeMusic, query, provider);
     },
 
     async musicSearchAlbums(query: string, provider: MusicProvider) {
-        return searchMusicAlbums(async () => (await init(), yt.music), query, provider);
+        return searchMusicAlbums(getYoutubeMusic, query, provider);
     },
 
     async musicSearchVideos(query: string) {
         await ensureStorage();
         const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        return searchMusicVideos(async () => (await init(), yt.music), downloaded, query);
+        return searchMusicVideos(getYoutubeMusic, downloaded, query);
     },
 
     async musicArtist(idOrQuery: string, nameHint?: string): Promise<ArtistDetails> {
         await ensureStorage();
         const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        return fetchArtistDetails(async () => (await init(), yt.music), downloaded, idOrQuery, nameHint);
+        return fetchArtistDetails(getYoutubeMusic, downloaded, idOrQuery, nameHint);
     },
 
     async musicArtistSongs(artistId: string, nameHint?: string): Promise<Song[]> {
         await ensureStorage();
         const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        return fetchArtistAllSongs(async () => (await init(), yt.music), downloaded, artistId, nameHint);
+        return fetchArtistAllSongs(getYoutubeMusic, downloaded, artistId, nameHint);
     },
 
     async musicCollection(id: string): Promise<CollectionDetails> {
         await ensureStorage();
         const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        return fetchCollectionDetails(async () => (await init(), yt.music), downloaded, id);
+        return fetchCollectionDetails(getYoutubeMusic, downloaded, id);
     },
 
     /**
@@ -1203,13 +1312,23 @@ export const routes = {
      * local. Pure search results (no index record) stay off-disk — they only
      * live in the frontend cache until explicitly added to a playlist.
      */
+    async musicPreparePlayback(id: string, quality: AudioQuality) {
+        if (!/^yt:[\w-]{11}$/.test(id) || !isAudioQuality(quality)) return;
+        const config = getConfig();
+        if (config.youtubeCookiesFile || config.youtubeBrowserProfileId || Date.now() < preferDownloaderUntil) return;
+        await ensureStorage();
+        if (await metadata.get(id)) return;
+        await audioOpening(id.slice(3), quality);
+    },
+
     async musicStream(
         id: string,
         encryptedJioSaavnUrl?: string,
         persist: boolean = true,
         _track?: Song,
         quality: AudioQuality = 'best',
-    ): Promise<Stream> {
+        progressive = false,
+    ): Promise<Stream & { mediaLength?: number; opening?: Uint8Array; localAudioPath?: string }> {
         if (!isAudioQuality(quality)) throw new Error('Invalid streaming quality.');
         // Downloaded/local songs must not wait on the YouTube client starting up.
         await ensureStorage();
@@ -1219,12 +1338,19 @@ export const routes = {
 
         // Already downloaded? Serve from storage.
         const record = await metadata.get(id);
-        if (record?.file && (await vfs.exists(record.file))) {
-            return {
-                data: new Uint8Array(await vfs.readFile(record.file)),
-                mimetype: audioMimetype(record.file),
-                savedToDisk: true,
-            };
+        const file = record?.file ?? ((protocol === 'fs' || protocol === 'local') ? cleanId : undefined);
+        if (file && await vfs.exists(file)) {
+            const mimetype = audioMimetype(file);
+            const local = vfs.localPath(file);
+            if (progressive && local && isAudioFile(file)) {
+                const root = await realpath(vfs.localPath('')!);
+                const path = await realpath(local);
+                const rel = relative(root, path);
+                if (rel && !rel.startsWith('..' + sep) && rel !== '..' && !isAbsolute(rel) && isAudioFile(path)) {
+                    return { data: new Uint8Array(), mimetype, localAudioPath: path, savedToDisk: true };
+                }
+            }
+            return { data: new Uint8Array(await vfs.readFile(file)), mimetype, savedToDisk: true };
         }
 
         let audio: Buffer;
@@ -1232,13 +1358,12 @@ export const routes = {
 
         switch (protocol) {
             case 'fs':
-            case 'local': {
-                const file = cleanId;
-                if (!(await vfs.exists(file))) throw new Error(`Track ${file} not found in music directory`);
-                return { data: new Uint8Array(await vfs.readFile(file)), mimetype: audioMimetype(file), savedToDisk: true };
-            }
+            case 'local':
+                throw new Error(`Track ${cleanId} not found in music directory`);
             case 'yt': {
-                audio = await fetchYoutubeAudio(cleanId, quality);
+                const source = await fetchYoutubeAudio(cleanId, quality, progressive && (!persist || !record));
+                if (!Buffer.isBuffer(source)) return { data: new Uint8Array(), ...source };
+                audio = source;
                 break;
             }
             case 'js': {
@@ -1333,6 +1458,26 @@ export const routes = {
         // Different names can sanitise to the same string; never overwrite.
         for (let n = 2; await vfs.exists(filename); n++) filename = `${safeName}_${createdAt}_${n}.m3u8`;
         await vfs.writeFile(filename, playlistHeader({ name, isProtected: false, thumbnail: '', createdAt }));
+        return readPlaylistFile(filename);
+    },
+
+    async musicPlaylistSave(name: string, tracks: Song[]): Promise<Playlist> {
+        await ensureStorage();
+        const items = [...new Map(tracks.map((track) => [track.id, track])).values()];
+        if (!items.length || items.some(({ id }) => !/^(yt|js|local|fs):[^\r\n\0]+$/.test(id))) {
+            throw new Error('Choose tracks to save to the playlist.');
+        }
+        const records: IndexRecord[] = [];
+        for (const { isDownloaded: _downloaded, recommendation: _reason, ...track } of items) {
+            if (!(await metadata.get(track.id))) records.push(track);
+        }
+        await metadata.upsertMany(records);
+        const filename = `playlist_${randomUUID()}.m3u8`;
+        const temp = `.${filename}.tmp`;
+        try {
+            await writePlaylist(temp, items, { name: oneLine(name).trim() || 'Untitled playlist', createdAt: Date.now(), isProtected: false, thumbnail: '' });
+            await vfs.rename(temp, filename);
+        } finally { await vfs.unlink(temp).catch(() => {}); }
         return readPlaylistFile(filename);
     },
 
@@ -1480,67 +1625,11 @@ export const routes = {
         });
     },
 
-    /**
-     * Autoplay / radio: songs similar to `seed`, from YouTube Music's automix
-     * "up next" engine. Non-YouTube seeds (JioSaavn, local files) are first
-     * matched to a YouTube Music song by title + artist. Ids in `exclude`
-     * (recently played / already queued) are filtered out.
-     */
-    async musicRadio(seed: Song, exclude: string[] = []): Promise<Song[]> {
-        await init();
-
-        // JioSaavn seeds: use JioSaavn's own recommendations first.
-        if (seed.id.startsWith('js:')) {
-            try {
-                const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-                const skip = new Set([...exclude, seed.id]);
-                const recos = (await Saavn.getRecommendations({ songId: seed.id.slice(3) }))
-                    .map((r) => saavnToSong(r, downloaded))
-                    .filter((r) => !skip.has(r.id));
-                if (recos.length) return recos;
-            } catch (err) {
-                console.warn('[radio] JioSaavn recommendations failed, falling back to YouTube Music:', err);
-            }
-        }
-
-        let videoId = seed.id.startsWith('yt:') ? seed.id.slice(3) : null;
-        if (!videoId) {
-            const query = `${seed.title} ${seed.artists.map((a) => a.name).join(' ')}`.trim();
-            const res = await yt.music.search(query, { type: 'song' });
-            videoId = res.songs?.contents?.[0]?.id ?? null;
-        }
-        if (!videoId) return [];
-
-        const panel = await yt.music.getUpNext(videoId, true);
-        const skip = new Set([...exclude, seed.id, `yt:${videoId}`]);
-        const downloaded = new Set((await metadata.all()).filter((r) => r.file).map((r) => r.id));
-        const seenTitles = new Set<string>();
-        const songs: Song[] = [];
-
-        for (const item of (panel?.contents ?? []) as any[]) {
-            // Automix panels can wrap items (e.g. PlaylistPanelVideoWrapper).
-            const video = item?.video_id ? item : item?.primary ?? item?.content;
-            if (!video?.video_id) continue;
-            const id = `yt:${video.video_id}`;
-            const title: string = video.title?.toString?.() || 'Untitled';
-            const artists = (video.artists?.length ? video.artists : [{ name: video.author || 'Unknown Artist' }]).map(
-                (a: any) => ({ name: a.name, thumbnails: [] }),
-            );
-            // Skip repeats and alternate uploads of the same song.
-            const titleKey = `${title.toLowerCase().replace(/\(.*?\)|\[.*?\]/g, '').trim()}|${artists[0]?.name?.toLowerCase()}`;
-            if (skip.has(id) || seenTitles.has(titleKey)) continue;
-            seenTitles.add(titleKey);
-            songs.push({
-                id,
-                title,
-                thumbnails: (video.thumbnail || []).map((t: any) => ({ url: t.url, width: t.width, height: t.height })),
-                artists,
-                album: video.album?.name ? { title: video.album.name, artists: [], thumbnails: [] } : null,
-                duration: video.duration?.seconds || 0,
-                isDownloaded: downloaded.has(id),
-            });
-        }
-        return songs;
+    /** Songs near the given seed for discovery, radio, or autoplay. */
+    async musicRadio(seed: Song, exclude: string[] = [], focused = false): Promise<Song[]> {
+        await ensureStorage();
+        const downloaded = new Set((await metadata.all()).filter((record) => record.file).map(({ id }) => id));
+        return fetchSongRadio(getYoutubeMusic, downloaded, seed, exclude, focused);
     },
 
     /**
@@ -1591,8 +1680,7 @@ export const routes = {
             // Then the real metadata from the source.
             try {
                 if (protocol === 'yt') {
-                    await init();
-                    const info = (await yt.music.getInfo(cleanId)).basic_info;
+                    const info = (await (await getYoutubeMusic()).getInfo(cleanId)).basic_info;
                     if (info.title) next.title = info.title;
                     const author = (info.author ?? info.channel?.name ?? '').replace(/\s*-\s*Topic$/i, '').trim();
                     if (author) next.artists = [{ name: author, thumbnails: [] }];
@@ -1688,6 +1776,15 @@ export const routes = {
             return file ? { id: record.id, title: record.title, bytes: file.size, removable: /^(yt|js):/.test(record.id) } : null;
         }))).filter((entry) => entry !== null);
         return { audio, cacheBytes: 0 };
+    },
+
+    async musicOfflineTracks(): Promise<Song[]> {
+        await ensureStorage();
+        if (!vfs.isLocal) return [];
+        const files = await listAudioFiles();
+        await migrateLegacyFiles(files);
+        const present = new Set(files);
+        return (await metadata.all()).filter(({ file }) => file && present.has(file)).map(MetadataStore.toSong);
     },
 
     async musicRemoveDownload(id: string) {
@@ -1968,10 +2065,26 @@ export const routes = {
         return routes.zetaImportBytes(readFileSync(filePath));
     },
 
+    async zetaUndoImportTime(): Promise<number | null> {
+        return withPlaylistLock('backup-storage', async () => {
+            await ensureStorage();
+            return importCheckpointTime(vfs);
+        });
+    },
+
+    async zetaUndoImport(): Promise<boolean> {
+        return withPlaylistLock('backup-storage', async () => {
+            await ensureStorage();
+            try { return await undoImportCheckpoint(vfs); }
+            finally { await reloadStorage(); }
+        });
+    },
+
     async zetaImportBytes(bytes: Uint8Array) {
         const { manifest, readAudio } = await openZetaBackup(bytes);
         return withPlaylistLock('backup-storage', async () => {
             await ensureStorage();
+            const before = await captureImportFiles(vfs);
             const addedFiles: string[] = [];
             const records: IndexRecord[] = [];
             try {
@@ -2045,6 +2158,7 @@ export const routes = {
                 ? (await readMuzzaEventsFromDb(base.db)).map(({ zetaId, ...event }) => ({ songId: zetaId, ...event }))
                 : [];
             await stats.mergeEvents(manifest.events, baseEvents, manifest.names ?? {});
+            await saveImportCheckpoint(vfs, before, addedFiles);
             return backupCounts(manifest);
         });
     },
@@ -2148,120 +2262,30 @@ export const routes = {
 
     /** Import Spotify playlist metadata exported as CSV by Exportify. */
     async spotifyPlaylistImportFrom(filePath: string): Promise<{ playlist: Playlist; imported: number; skipped: number }> {
-        await init();
         const source = resolve(filePath);
         const tracks = parseExportifyCsv(readFileSync(source, 'utf8'));
         if (!tracks.length) throw new Error('The Exportify CSV contains no tracks.');
 
-        const limit = 500;
-        const selected = tracks.slice(0, limit);
-        const downloaded = new Set((await metadata.all()).filter((record) => record.file).map((record) => record.id));
-        const songs: (Song | null)[] = new Array(selected.length).fill(null);
-        const matchCache = new Map<string, Song | null>();
-        let next = 0;
-        let skipped = Math.max(0, tracks.length - selected.length);
-
-        const resolveTrack = async (track: (typeof selected)[number]): Promise<Song | null> => {
-            const cacheKey = `${comparableText(track.title)}:${track.artists.map(comparableText).sort().join('|')}`;
-            if (matchCache.has(cacheKey)) return matchCache.get(cacheKey) ?? null;
-
-            const query = [track.title, track.artists.join(' '), track.album].filter(Boolean).join(' ');
-            const result = await yt.music.search(query, { type: 'song' });
-            const candidates = (result.songs?.contents ?? [])
-                .map((item: any) => ytToSong(item, downloaded))
-                .filter((song: Song | null): song is Song => song !== null)
-                .map((song: Song) => {
-                    const titleMatches = comparableText(song.title) === comparableText(track.title);
-                    const artistMatches = song.artists.some((artist) => {
-                        const candidate = comparableText(artist.name);
-                        return track.artists.some((name) => {
-                            const sourceArtist = comparableText(name);
-                            return candidate === sourceArtist || candidate.includes(sourceArtist) || sourceArtist.includes(candidate);
-                        });
-                    });
-                    if (!titleMatches || !artistMatches) return { song, score: -1 };
-
-                    const albumScore = track.album && comparableText(song.album?.title ?? '') === comparableText(track.album) ? 2 : 0;
-                    const durationScore = track.durationSeconds && song.duration
-                        ? Math.max(0, 1 - Math.abs(track.durationSeconds - song.duration) / Math.max(track.durationSeconds, song.duration))
-                        : 0;
-                    return { song, score: 10 + albumScore + durationScore };
-                })
-                .filter((candidate: { song: Song; score: number }) => candidate.score >= 10)
-                .sort((a: { score: number }, b: { score: number }) => b.score - a.score);
-            const match = candidates[0]?.song ?? null;
-            matchCache.set(cacheKey, match);
-            return match;
-        };
-
-        await Promise.all(Array.from({ length: Math.min(4, selected.length) }, async () => {
-            while (next < selected.length) {
-                const index = next++;
-                try {
-                    songs[index] = await resolveTrack(selected[index]);
-                    if (!songs[index]) skipped++;
-                } catch (error) {
-                    console.warn(`[Spotify playlist import] Could not match "${selected[index].title}":`, error);
-                    skipped++;
-                }
-            }
-        }));
-
-        const importedSongs = songs.filter((song): song is Song => song !== null);
-        if (!importedSongs.length) throw new Error('No Spotify tracks could be matched to playable YouTube Music songs.');
-
+        const { songs, skipped } = await matchSpotifyTracks(tracks);
         const playlistName = basename(source, extname(source)).trim() || 'Spotify playlist';
-        const playlist = await routes.musicPlaylistCreate(playlistName);
-        await writePlaylist(playlist.id, importedSongs, await readPlaylistMeta(playlist.id));
-        return { playlist: await readPlaylistFile(playlist.id), imported: importedSongs.length, skipped };
+        const playlist = await routes.musicPlaylistSave(playlistName, songs);
+        return { playlist, imported: playlist.tracks.length, skipped };
     },
 
-    /** Import a public YouTube playlist into the local library. */
+    async spotifyPlaylistImportUrl(url: string): Promise<{ playlist: Playlist; imported: number; skipped: number }> {
+        const input = await fetchSpotifyPlaylist(url);
+        const { songs, skipped } = await matchSpotifyTracks(input.tracks);
+        const playlist = await routes.musicPlaylistSave(input.name, songs);
+        return { playlist, imported: playlist.tracks.length, skipped: input.skipped + skipped };
+    },
+
     async youtubePlaylistImport(url: string): Promise<{ playlist: Playlist; imported: number; skipped: number }> {
-        await init();
-        let parsed: URL;
-        try {
-            parsed = new URL(url);
-        } catch {
-            throw new Error('Enter a valid YouTube playlist URL.');
-        }
-
-        const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-        if (!['youtube.com', 'music.youtube.com', 'm.youtube.com', 'youtu.be'].includes(host)) {
-            throw new Error('Only YouTube playlist links are supported.');
-        }
-        const playlistId = parsed.searchParams.get('list');
-        if (!playlistId || !/^[\w-]{10,}$/.test(playlistId)) {
-            throw new Error('The link does not contain a valid YouTube playlist ID.');
-        }
-
-        const playlistInfo = await yt.getPlaylist(playlistId);
-        const downloaded = new Set((await metadata.all()).filter((record) => record.file).map((record) => record.id));
-        const songs: Song[] = [];
-        let skipped = 0;
-        let processed = 0;
-        let page = playlistInfo;
-
-        while (processed < 500) {
-            for (const item of page.items) {
-                if (processed >= 500) break;
-                processed++;
-                const song = ytToSong(item, downloaded);
-                if (song) songs.push(song);
-                else skipped++;
-            }
-            if (processed >= 500 || !page.has_continuation) break;
-            page = await page.getContinuation();
-        }
-
-        const remaining = Number.parseInt(playlistInfo.info.total_items, 10);
-        if (Number.isFinite(remaining)) skipped += Math.max(0, remaining - processed);
-        if (!songs.length) throw new Error('No playable tracks were found in this YouTube playlist.');
-
-        const name = musicText(playlistInfo.info.title ?? '').trim() || 'YouTube playlist';
-        const playlist = await routes.musicPlaylistCreate(name);
-        await writePlaylist(playlist.id, songs, await readPlaylistMeta(playlist.id));
-        return { playlist: await readPlaylistFile(playlist.id), imported: songs.length, skipped };
+        await ensureStorage();
+        const downloaded = new Set((await metadata.all()).filter(({ file }) => file).map(({ id }) => id));
+        const { name, songs, skipped } = await fetchYoutubePlaylist(url, downloaded,
+            async (id) => (await getYoutubeCatalog()).getPlaylist(id), async (id) => (await getYoutubeMusic()).getPlaylist(id));
+        const playlist = await routes.musicPlaylistSave(name, songs);
+        return { playlist, imported: songs.length, skipped };
     },
 
     /* ------------------------------- stats -------------------------------- */
@@ -2438,7 +2462,7 @@ async function downloadSong(track?: Song, trackId?: string, quality: AudioQualit
     } else if (protocol === 'yt') {
         audio = await fetchYoutubeAudio(cleanId, quality);
         // Metadata is best-effort when the built-in YouTube client is unavailable.
-        const info = await init().then(() => yt.music.getInfo(cleanId)).catch(() => null);
+        const info = await getYoutubeMusic().then((music) => music.getInfo(cleanId)).catch(() => null);
         title = track?.title || info?.basic_info.title || 'Untitled';
         const author = info?.basic_info.author ?? info?.basic_info.channel?.name ?? 'Unknown Artist';
         if (!artists.length) artists = [{ name: author, thumbnails: [] }];

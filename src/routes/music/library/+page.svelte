@@ -7,7 +7,7 @@
     import { ui } from "$lib/state/ui.svelte";
     import { createPlaylistWith, openPlaylist } from "$lib/actions";
     import { settingsState } from "$lib/state/settings.svelte";
-    import { isAndroid } from "$lib/platform";
+    import { isMobile } from "$lib/platform";
     import { formatLongDuration } from "$lib/utils";
     import type { Playlist } from "$lib/schema";
 
@@ -35,19 +35,21 @@
 
     function importMenu(e: MouseEvent) {
         ui.openMenu(e, [
-            { label: "Import M3U playlist…", icon: "list-music", action: () => settingsState.importM3uPlaylist() },
-            { label: "Import Spotify CSV…", icon: "list-music", action: () => settingsState.importSpotifyPlaylist() },
             {
-                label: "Import YouTube playlist…",
+                label: "Import playlist link…",
                 icon: "list-music",
                 action: async () => {
-                    const url = await ui.prompt("Import YouTube playlist", {
-                        placeholder: "https://www.youtube.com/playlist?list=…",
+                    const url = await ui.prompt("Import playlist link", {
+                        placeholder: "Spotify or YouTube playlist URL",
                         confirmLabel: "Import",
                     });
-                    if (url) await settingsState.importYoutubePlaylist(url);
+                    if (url) await settingsState.importPlaylistLink(url);
                 },
             },
+            ...(!isMobile ? [
+                { label: "Import M3U playlist…", icon: "list-music" as const, action: () => settingsState.importM3uPlaylist() },
+                { label: "Import Spotify CSV…", icon: "list-music" as const, action: () => settingsState.importSpotifyPlaylist() },
+            ] : []),
         ]);
     }
 
@@ -94,12 +96,21 @@
             </p>
         </div>
         <div class="head-actions">
-            {#if !isAndroid}
-                <button class="btn" onclick={importMenu}><Icon name="download" /> Import playlist</button>
-            {/if}
+            <button class="btn" onclick={importMenu} disabled={settingsState.busyOnlinePlaylist !== false}>
+                {#if settingsState.busyOnlinePlaylist}<span class="spin"><Icon name="loader-circle" /></span>{:else}<Icon name="download" />{/if}
+                Import playlist
+            </button>
             <button class="btn btn-primary" onclick={() => createPlaylistWith()}><Icon name="plus" /> New playlist</button>
         </div>
     </header>
+
+    <nav class="library-views" aria-label="Library views">
+        <a class="btn" href="/music/library/songs"><Icon name="music-2" /> Songs</a>
+        <a class="btn" href="/music/library/albums"><Icon name="disc-3" /> Albums</a>
+        <a class="btn" href="/music/library/artists"><Icon name="mic-vocal" /> Artists</a>
+        <a class="btn" href="/music/library/downloads"><Icon name="download" /> Downloads</a>
+        <a class="btn" href="/music/radio"><Icon name="radio" /> Radio</a>
+    </nav>
 
     <div class="toolbar">
         <label class="filter">
@@ -158,6 +169,7 @@
 </div>
 
 <style>
+    .library-views { display:flex; flex-wrap:wrap; gap:7px; margin-bottom:16px; }
     .head {
         display: flex;
         align-items: flex-end;

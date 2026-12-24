@@ -17,6 +17,11 @@ for (const name of expected) {
     const asset = assets.find((entry) => entry.name === name);
     if (!asset || asset.state !== 'uploaded' || asset.size <= 0) throw new Error(`Release asset is missing, empty, or incomplete: ${name}`);
 }
+const ios = assets.find((entry) => entry.name === `Zeta-${version}-ios-unsigned.ipa`);
+if (ios) {
+    if (ios.state !== "uploaded" || ios.size <= 0) throw new Error("The optional iOS package is incomplete.");
+    expected.push(ios.name);
+}
 const unexpected = assets.filter((entry) => !expected.includes(entry.name));
 if (unexpected.length) throw new Error(`Unexpected release assets: ${unexpected.map((entry) => entry.name).join(', ')}`);
 if (assets.length !== expected.length) throw new Error('Release asset count does not match the expected package set.');

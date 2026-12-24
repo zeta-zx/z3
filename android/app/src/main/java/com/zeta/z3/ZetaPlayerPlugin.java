@@ -1,10 +1,13 @@
 package com.zeta.z3;
 
 import android.content.ComponentName;
+import android.content.Intent;
+import android.util.Log;
 import android.net.Uri;
 import android.os.Handler;
 import android.os.Looper;
 import androidx.core.content.ContextCompat;
+import androidx.lifecycle.Lifecycle;
 import androidx.media3.common.MediaItem;
 import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.PlaybackException;
@@ -27,12 +30,16 @@ import java.util.function.Consumer;
 
 @CapacitorPlugin(name = "ZetaPlayer")
 public class ZetaPlayerPlugin extends Plugin {
+    private static final String STATION_PREFIX = "live:";
     private static volatile ZetaPlayerPlugin onlineBridge;
     private static final AtomicReference<String> pendingWidgetCommand = new AtomicReference<>();
     private final ConcurrentHashMap<String, SettableFuture<String>> onlineRequests = new ConcurrentHashMap<>();
     private ListenableFuture<MediaController> connecting;
     private MediaController controller;
     private String playbackRevision = "";
+    private boolean replacingSource;
+    private boolean wayshipEnabled;
+    private boolean wayshipForeground;
     private volatile boolean onlineBridgeReady;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Runnable ticker = new Runnable() {
@@ -166,18 +173,74 @@ public class ZetaPlayerPlugin extends Plugin {
         });
     }
 
+    @PluginMethod public void setWayshipBackground(PluginCall call) {
+        getActivity().runOnUiThread(() -> {
+            wayshipEnabled = call.getBoolean("enabled", false);
+            if (wayshipEnabled) maybeStartWayshipForeground();
+            else getContext().stopService(new Intent(getContext(), ZetaWayshipService.class));
+            call.resolve();
+        });
+    }
+
+    private void maybeStartWayshipForeground() {
+        if (!wayshipEnabled || wayshipForeground ||
+                !getActivity().getLifecycle().getCurrentState().isAtLeast(Lifecycle.State.RESUMED)) return;
+        try {
+            ContextCompat.startForegroundService(getContext(), new Intent(getContext(), ZetaWayshipService.class));
+        } catch (RuntimeException error) {
+            Log.w("ZetaPlayback", "Could not enable Wayship background controls.", error);
+        }
+    }
+
+    static void wayshipForegroundChanged(boolean active) {
+        ZetaPlayerPlugin plugin = onlineBridge;
+        if (plugin == null) return;
+        plugin.wayshipForeground = active;
+        if (plugin.getBridge().getWebView() instanceof ZetaBackgroundWebView view) view.setWayshipActive(active);
+    }
+
+    static void stopWayshipBackgroundByUser() {
+        ZetaPlayerPlugin plugin = onlineBridge;
+        if (plugin == null) return;
+        plugin.wayshipEnabled = false;
+        plugin.notifyListeners("wayshipBackgroundStopped", new JSObject(), true);
+    }
+
+    @Override protected void handleOnResume() {
+        handler.post(this::maybeStartWayshipForeground);
+    }
+
+    @PluginMethod public void holdForSourceTransition(PluginCall call) {
+        run(call, player -> {
+            replacingSource = player.getCurrentMediaItem() != null;
+            // Keep the existing Media3 session alive while the next URI resolves,
+            // without still playing the old track after a manual song change.
+            if (replacingSource && player.getPlaybackState() != Player.STATE_ENDED) player.pause();
+            emitState();
+        });
+    }
+
+    @androidx.annotation.OptIn(markerClass = androidx.media3.common.util.UnstableApi.class)
     @PluginMethod
     public void setSource(PluginCall call) {
         String uri = call.getString("uri");
-        if (uri == null || !uri.startsWith("file://")) { call.reject("Choose a local audio file."); return; }
+        String id = call.getString("id", uri);
+        // Only a radio station the listener added may use a network source through this bridge.
+        boolean station = id != null && id.startsWith(STATION_PREFIX) && uri != null && uri.startsWith("https://");
+        boolean downloading = uri != null && DownloadingAudioSource.find(Uri.parse(uri)) != null;
+        if (!station && !downloading && (uri == null || !uri.startsWith("file://"))) {
+            call.reject("Choose a local audio file or an https radio station.");
+            return;
+        }
         run(call, player -> {
             MediaMetadata.Builder metadata = new MediaMetadata.Builder()
                 .setTitle(call.getString("title", "Zeta"))
                 .setArtist(call.getString("artist", ""));
             String artwork = call.getString("artwork");
             if (artwork != null && artwork.startsWith("https://")) metadata.setArtworkUri(Uri.parse(artwork));
-            MediaItem item = new MediaItem.Builder().setUri(uri).setMediaId(call.getString("id", uri))
+            MediaItem item = new MediaItem.Builder().setUri(uri).setMediaId(id)
                 .setMediaMetadata(metadata.build()).build();
+            replacingSource = false;
             player.setMediaItem(item, (long) (call.getDouble("position", 0.0) * 1000));
             player.setPlayWhenReady(!call.getBoolean("paused", true));
             player.prepare();
@@ -187,7 +250,12 @@ public class ZetaPlayerPlugin extends Plugin {
 
     @PluginMethod public void setPaused(PluginCall call) {
         run(call, player -> {
-            player.setPlayWhenReady(!call.getBoolean("paused", true));
+            boolean paused = call.getBoolean("paused", true);
+            MediaItem item = player.getCurrentMediaItem();
+            if (!paused && item != null && item.mediaId.startsWith(STATION_PREFIX) && player.getPlaybackState() == Player.STATE_IDLE) {
+                player.prepare();
+            }
+            player.setPlayWhenReady(!paused);
             acknowledgePlayback(call);
         });
     }
@@ -218,7 +286,12 @@ public class ZetaPlayerPlugin extends Plugin {
         run(call, player -> player.setVolume((float) Math.max(0, Math.min(1, call.getDouble("volume", 1.0)))));
     }
     @PluginMethod public void clear(PluginCall call) {
-        run(call, player -> { player.stop(); player.clearMediaItems(); });
+        run(call, player -> {
+            replacingSource = false;
+            player.stop();
+            player.clearMediaItems();
+            emitState();
+        });
     }
     @PluginMethod public void setKeepAwake(PluginCall call) {
         getActivity().runOnUiThread(() -> {
@@ -242,6 +315,10 @@ public class ZetaPlayerPlugin extends Plugin {
     }
 
     private void emitState() {
+        if (getBridge().getWebView() instanceof ZetaBackgroundWebView view) {
+            view.setPlaybackActive(controller != null && controller.getCurrentMediaItem() != null &&
+                (replacingSource || (controller.getPlayWhenReady() && controller.getPlaybackState() != Player.STATE_IDLE)));
+        }
         if (controller == null || controller.getCurrentMediaItem() == null) return;
         JSObject state = new JSObject();
         state.put("id", controller.getCurrentMediaItem().mediaId);
@@ -257,7 +334,10 @@ public class ZetaPlayerPlugin extends Plugin {
     @Override
     protected void handleOnDestroy() {
         onlineBridgeReady = false;
-        if (onlineBridge == this) onlineBridge = null;
+        if (onlineBridge == this) {
+            onlineBridge = null;
+            getContext().stopService(new Intent(getContext(), ZetaWayshipService.class));
+        }
         for (SettableFuture<String> request : onlineRequests.values()) {
             request.setException(new IllegalStateException("The Zeta app was closed during the online music request."));
         }

@@ -84,21 +84,27 @@ export class AndroidStorage {
         return data;
     }
 
+    async song(id: string): Promise<StoredSong | undefined> {
+        await this.writing;
+        return structuredClone((await this.load()).songs[id]);
+    }
+
     async snapshot(): Promise<MobileLibrary> {
         await this.writing;
         return structuredClone(await this.load());
     }
 
-    edit<T>(update: (library: MobileLibrary) => T): Promise<T> {
+    edit<T>(update: (library: MobileLibrary) => T | Promise<T>, afterCommit?: (result: T) => Promise<void>): Promise<T> {
         const run = async () => {
             const library = structuredClone(await this.load());
-            const result = update(library);
+            const result = await update(library);
             await this.filesystem.writeFile({
                 directory: Directory.Data, path: `${INDEX}.tmp`,
                 data: JSON.stringify(library), encoding: Encoding.UTF8,
             });
             await this.filesystem.rename({ directory: Directory.Data, from: `${INDEX}.tmp`, to: INDEX });
             this.loading = Promise.resolve(library);
+            await afterCommit?.(result);
             return structuredClone(result);
         };
         const next = this.writing.then(run, run);

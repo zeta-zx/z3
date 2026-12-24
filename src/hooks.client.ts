@@ -29,6 +29,10 @@ window.addEventListener("unhandledrejection", (event) => {
 });
 
 export const handleError: HandleClientError = ({ error, message }) => {
+    if (import.meta.env.MODE === 'ios') {
+        const diagnostics = (window as Window & { __zetaStartupErrors?: string[] }).__zetaStartupErrors;
+        diagnostics?.push(error instanceof Error ? `${error.name}: ${error.message}\n${error.stack ?? ''}` : String(error));
+    }
     recoverFromChunkError(error);
     return { message };
 };

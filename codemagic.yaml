@@ -1,0 +1,71 @@
+workflows:
+  ios-preview:
+    name: Zeta iOS Simulator
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: '26.0'
+      node: '24'
+    scripts:
+      - name: Install dependencies and sync Capacitor
+        script: |
+          set -e
+          npm ci
+          npm run check
+          npm run ios:sync
+      - name: Build Zeta for iOS Simulator
+        script: |
+          set -e
+          xcodebuild -project ios/App/App.xcodeproj -scheme App \
+            -configuration Debug -sdk iphonesimulator -destination 'generic/platform=iOS Simulator' \
+            -derivedDataPath build-ios CODE_SIGNING_ALLOWED=NO build
+          ditto -c -k --keepParent build-ios/Build/Products/Debug-iphonesimulator/App.app Zeta-iOS-Simulator.zip
+      - name: Launch Zeta on an iPhone simulator
+        script: |
+          set -e
+          mkdir -p simulator-report
+          app=build-ios/Build/Products/Debug-iphonesimulator/App.app
+          udid=$(xcrun simctl list devices available -j | node -e 'let s=""; process.stdin.on("data",x=>s+=x);process.stdin.on("end",()=>{const devices=Object.values(JSON.parse(s).devices).flat();const phone=devices.find(d=>d.name==="iPhone 17")||devices.find(d=>d.name.startsWith("iPhone"));if(!phone)process.exit(1);console.log(phone.udid)})')
+          trap 'xcrun simctl shutdown "$udid" >/dev/null 2>&1 || true' EXIT
+          xcrun simctl boot "$udid"
+          xcrun simctl bootstatus "$udid" -b
+          xcrun simctl install "$udid" "$app"
+          xcrun simctl launch "$udid" com.zeta.z3 --zeta-smoke-test | tee simulator-report/launch.txt
+          pid=$(awk '{print $NF}' simulator-report/launch.txt)
+          test "$pid" -gt 0
+          sleep 32
+          xcrun simctl io "$udid" screenshot simulator-report/Zeta-iPhone.png
+          xcrun simctl spawn "$udid" log show --last 2m --predicate 'subsystem == "com.zeta.z3"' > simulator-report/runtime.log
+          grep -F 'ZETA_SMOKE_PASS' simulator-report/runtime.log
+          xcrun simctl spawn "$udid" launchctl list | awk -v pid="$pid" '$1 == pid && /com.zeta.z3/ { live=1 } END { exit !live }'
+    artifacts:
+      - Zeta-iOS-Simulator.zip
+      - simulator-report/*
+
+  ios-device-preview:
+    name: Zeta iPhone Release
+    instance_type: mac_mini_m2
+    max_build_duration: 25
+    environment:
+      xcode: '26.0'
+      node: '24'
+    scripts:
+      - name: Install dependencies and sync Capacitor
+        script: |
+          set -e
+          npm ci
+          npm run check
+          npm run ios:sync
+      - name: Build unsigned iPhone IPA
+        script: |
+          set -e
+          xcodebuild -project ios/App/App.xcodeproj -scheme App \
+            -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
+            -derivedDataPath build-ios CODE_SIGNING_ALLOWED=NO build
+          app=build-ios/Build/Products/Release-iphoneos/App.app
+          test -f "$app/App"
+          mkdir -p ipa-staging/Payload
+          ditto "$app" ipa-staging/Payload/App.app
+          (cd ipa-staging && ditto -c -k --keepParent Payload ../Zeta-0.6.16-ios-unsigned.ipa)
+    artifacts:
+      - Zeta-0.6.16-ios-unsigned.ipa

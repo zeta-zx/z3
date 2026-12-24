@@ -1,15 +1,45 @@
 import devtoolsJson from 'vite-plugin-devtools-json';
 import { sveltekit } from '@sveltejs/kit/vite';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 import electron from 'vite-plugin-electron/simple'
 import { notBundle } from 'vite-plugin-electron/plugin';
 import type { ChildProcess } from 'node:child_process';
+
+// WKWebView uses a custom local scheme. Its Location and URL APIs can disagree
+// about the serialized origin, which can send Kit into full-page navigation.
+function iosCapacitorRouting(): Plugin {
+    return {
+        name: 'zeta-ios-capacitor-routing',
+        enforce: 'pre',
+        transform(code, id) {
+            if (id.endsWith('/@sveltejs/kit/src/runtime/client/utils.js')) {
+                return code
+                    .replace("export const origin = BROWSER ? location.origin : '';", `export const origin = BROWSER ? location.origin : '';
+export function same_origin(url) {
+    return location.protocol === 'capacitor:'
+        ? url.protocol === location.protocol && url.host === location.host
+        : url.origin === origin;
+}`)
+                    .replace('url.origin !== origin ||', '!same_origin(url) ||')
+                    .replace('url?.origin === origin &&', 'url && same_origin(url) &&');
+            }
+            if (id.endsWith('/@sveltejs/kit/src/runtime/client/client.js')) {
+                return code
+                    .replace('\torigin,', '\tsame_origin,')
+                    .replaceAll('url.origin !== origin', '!same_origin(url)')
+                    .replaceAll('url.origin === origin', 'same_origin(url)')
+                    .replace('if (document.URL !== location.href)', 'if (location.protocol !== "capacitor:" && document.URL !== location.href)');
+            }
+        },
+    };
+}
 
 export default defineConfig(({ mode }) => ({
     plugins: [
         sveltekit(),
         devtoolsJson(),
-        mode !== 'android' && electron({
+        mode === 'ios' && iosCapacitorRouting(),
+        !['android', 'ios'].includes(mode) && electron({
             main: {
                 // main.ts runs in Electron's main process; backend.ts is the
                 // utility process that does all the heavy lifting.

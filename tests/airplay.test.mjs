@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { airplayShare, airplayStop } from '../electron/lib/airplay.ts';
+import { airplayShare, airplayShareStream, airplayStop } from '../electron/lib/airplay.ts';
 
 test('the AirPlay audio share serves byte ranges only on its private URL', async () => {
     const bytes = Uint8Array.from({ length: 100 }, (_, i) => i);
@@ -40,4 +40,31 @@ test('the AirPlay audio share serves byte ranges only on its private URL', async
 
 test('sharing an empty song fails clearly', async () => {
     await assert.rejects(airplayShare(new Uint8Array(), 'audio/mp4'), /no audio to share/);
+});
+
+test('AirPlay forwards range requests for progressive audio only through a media grant', async () => {
+    const grant = 'zeta-media://audio/12345678-1234-1234-1234-123456789abc';
+    const calls = [];
+    const serve = async (request) => {
+        calls.push([request.url, request.method, request.headers.get('range')]);
+        if (request.method === 'HEAD') return new Response(null, { headers: { 'Content-Length': '8' } });
+        return new Response(Uint8Array.of(3, 4), {
+            status: 206, headers: { 'Content-Range': 'bytes 3-4/8' },
+        });
+    };
+    await assert.rejects(airplayShareStream('https://example.org', serve), /Invalid audio grant/);
+    const url = await airplayShareStream(grant, serve);
+    try {
+        const head = await fetch(url, { method: 'HEAD' });
+        assert.equal(head.headers.get('content-length'), '8');
+        const range = await fetch(url, { headers: { Range: 'bytes=3-4' } });
+        assert.equal(range.status, 206);
+        assert.equal(range.headers.get('content-range'), 'bytes 3-4/8');
+        assert.deepEqual([...new Uint8Array(await range.arrayBuffer())], [3, 4]);
+        assert.equal((await fetch(url, { method: 'POST' })).status, 405);
+        assert.equal((await fetch(new URL('/other', url))).status, 404);
+        assert.deepEqual(calls, [[grant, 'HEAD', null], [grant, 'GET', 'bytes=3-4']]);
+    } finally {
+        await airplayStop();
+    }
 });

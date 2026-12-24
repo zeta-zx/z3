@@ -14,7 +14,11 @@ import androidx.media3.common.MediaMetadata;
 import androidx.media3.common.Player;
 import androidx.media3.common.util.UnstableApi;
 import androidx.media3.datasource.DefaultDataSource;
+import androidx.media3.exoplayer.source.ProgressiveMediaSource;
 import androidx.media3.datasource.DefaultHttpDataSource;
+import androidx.media3.exoplayer.drm.DrmSessionManagerProvider;
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy;
+import androidx.media3.exoplayer.source.MediaSource;
 import androidx.media3.exoplayer.ExoPlayer;
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory;
 import androidx.media3.session.LibraryResult;
@@ -185,8 +189,26 @@ public class PlaybackService extends MediaLibraryService {
         var httpFactory = new DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36")
             .setDefaultRequestProperties(requestHeaders);
+        var normalSources = new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, httpFactory));
+        var downloadingSources = new ProgressiveMediaSource.Factory(DownloadingAudioSource::new);
         ExoPlayer player = new ExoPlayer.Builder(this, renderers)
-            .setMediaSourceFactory(new DefaultMediaSourceFactory(new DefaultDataSource.Factory(this, httpFactory)))
+            .setMediaSourceFactory(new MediaSource.Factory() {
+                @Override public MediaSource createMediaSource(MediaItem item) {
+                    return item.localConfiguration != null && DownloadingAudioSource.SCHEME.equals(item.localConfiguration.uri.getScheme())
+                        ? downloadingSources.createMediaSource(item) : normalSources.createMediaSource(item);
+                }
+                @Override public int[] getSupportedTypes() { return normalSources.getSupportedTypes(); }
+                @Override public MediaSource.Factory setDrmSessionManagerProvider(DrmSessionManagerProvider provider) {
+                    normalSources.setDrmSessionManagerProvider(provider);
+                    downloadingSources.setDrmSessionManagerProvider(provider);
+                    return this;
+                }
+                @Override public MediaSource.Factory setLoadErrorHandlingPolicy(LoadErrorHandlingPolicy policy) {
+                    normalSources.setLoadErrorHandlingPolicy(policy);
+                    downloadingSources.setLoadErrorHandlingPolicy(policy);
+                    return this;
+                }
+            })
             .setAudioAttributes(new AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MUSIC).build(), true)
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(C.WAKE_MODE_LOCAL)

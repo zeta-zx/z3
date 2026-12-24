@@ -10,7 +10,8 @@
  */
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { createHash, randomUUID } from 'crypto';
-import { createServer, type Server } from 'http';
+import { createServer, type Server, type RequestListener } from 'http';
+import { Writable } from 'node:stream';
 import { createInterface } from 'readline';
 import { existsSync, readFileSync } from 'fs';
 import { chmod, mkdir, rename, rm } from 'fs/promises';
@@ -178,10 +179,8 @@ function closeShare() {
     share = null;
 }
 
-function shareAudio(bytes: Uint8Array, mimetype: string): Promise<string> {
+function serveShare(handler: RequestListener): Promise<string> {
     closeShare();
-    const body = Buffer.from(bytes);
-    const type = mimetype || 'audio/mp4';
     // A random path keeps other local processes from guessing the URL.
     const path = `/${randomUUID()}`;
     return new Promise((resolve, reject) => {
@@ -190,25 +189,11 @@ function shareAudio(bytes: Uint8Array, mimetype: string): Promise<string> {
                 response.writeHead(404).end();
                 return;
             }
-            const match = request.headers.range && /^bytes=(\d+)-(\d*)$/.exec(request.headers.range.trim());
-            if (match) {
-                const start = Number(match[1]);
-                const end = Math.min(match[2] ? Number(match[2]) : body.length - 1, body.length - 1);
-                if (!Number.isSafeInteger(start) || start >= body.length || end < start) {
-                    response.writeHead(416, { 'Content-Range': `bytes */${body.length}` }).end();
-                    return;
-                }
-                response.writeHead(206, {
-                    'Content-Type': type,
-                    'Content-Range': `bytes ${start}-${end}/${body.length}`,
-                    'Content-Length': end - start + 1,
-                    'Accept-Ranges': 'bytes',
-                });
-                response.end(body.subarray(start, end + 1));
+            if (request.method !== 'GET' && request.method !== 'HEAD') {
+                response.writeHead(405).end();
                 return;
             }
-            response.writeHead(200, { 'Content-Type': type, 'Content-Length': body.length, 'Accept-Ranges': 'bytes' });
-            response.end(body);
+            handler(request, response);
         });
         server.once('error', reject);
         server.listen(0, '127.0.0.1', () => {
@@ -217,6 +202,55 @@ function shareAudio(bytes: Uint8Array, mimetype: string): Promise<string> {
             share = { server, url: `http://127.0.0.1:${port}${path}` };
             resolve(share.url);
         });
+    });
+}
+
+function shareAudio(bytes: Uint8Array, mimetype: string): Promise<string> {
+    const body = Buffer.from(bytes);
+    const type = mimetype || 'audio/mp4';
+    return serveShare((request, response) => {
+        const match = request.headers.range && /^bytes=(\d+)-(\d*)$/.exec(request.headers.range.trim());
+        if (match) {
+            const start = Number(match[1]);
+            const end = Math.min(match[2] ? Number(match[2]) : body.length - 1, body.length - 1);
+            if (!Number.isSafeInteger(start) || start >= body.length || end < start) {
+                response.writeHead(416, { 'Content-Range': `bytes */${body.length}` }).end();
+                return;
+            }
+            response.writeHead(206, {
+                'Content-Type': type,
+                'Content-Range': `bytes ${start}-${end}/${body.length}`,
+                'Content-Length': end - start + 1,
+                'Accept-Ranges': 'bytes',
+            });
+            response.end(body.subarray(start, end + 1));
+            return;
+        }
+        response.writeHead(200, { 'Content-Type': type, 'Content-Length': body.length, 'Accept-Ranges': 'bytes' });
+        response.end(body);
+    });
+}
+
+// AVPlayer cannot open Electron protocol URLs. Resolve only existing audio
+// grants and let the media handler stream the ranges the player requests.
+export async function airplayShareStream(url: string, serve: (request: Request) => Promise<Response>) {
+    if (!/^zeta-media:\/\/audio\/[0-9a-f-]{36}$/.test(url)) throw new Error('Invalid audio grant.');
+    return serveShare(async (request, response) => {
+        const controller = new AbortController();
+        response.once('close', () => controller.abort());
+        try {
+            const result = await serve(new Request(url, {
+                method: request.method,
+                headers: request.headers.range ? { Range: request.headers.range } : {},
+                signal: controller.signal,
+            }));
+            response.writeHead(result.status, Object.fromEntries(result.headers));
+            if (result.body) await result.body.pipeTo(Writable.toWeb(response));
+            else response.end();
+        } catch {
+            if (response.headersSent) response.destroy();
+            else response.writeHead(502).end();
+        }
     });
 }
 

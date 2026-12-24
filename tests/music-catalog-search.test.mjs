@@ -87,3 +87,11 @@ test('song search that reaches YouTube but matches nothing returns an empty resu
     const getYt = fakeYt(() => ({ contents: [] }));
     assert.deepEqual(await searchMusicSongs(getYt, new Set(), 'zzzz no such song', 'yt'), []);
 });
+
+test('a song that only exists as a video still outranks loose song matches', async () => {
+    const loose = { id: 'aaaaaaaaaaa', title: 'The King for a 1000 Years', artists: [{ name: 'Helloween & Years' }], duration: { seconds: 200 } };
+    const wanted = { id: 'bbbbbbbbbbb', title: 'King (Official Video)', artists: [{ name: 'Years & Years' }], duration: { seconds: 216 } };
+    const yt = { search: async (_query, { type }) => type === 'video' ? { videos: { contents: [wanted] } } : { songs: { contents: [loose] } } };
+    const results = await searchMusicSongs(async () => yt, new Set(), 'king by years and years', 'yt');
+    assert.equal(results[0]?.id, 'yt:bbbbbbbbbbb');
+});

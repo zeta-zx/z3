@@ -2,6 +2,7 @@
     import { registerPlugin, type PluginListenerHandle } from '@capacitor/core';
     import { onMount, untrack } from 'svelte';
     import { nextTrack, previousTrack } from '$lib/state/player.svelte';
+    import { isAndroid } from '$lib/platform';
     import { audioEffects } from '$lib/state/audio-effects.svelte';
     import { androidPreferences } from '$lib/state/android.svelte';
     import type { Song } from '$lib/schema';
@@ -13,6 +14,7 @@
         seek(options: { position: number }): Promise<void>;
         setAudioEffects(options: { bands: number[]; leveling: boolean }): Promise<void>;
         setVolume(options: { volume: number }): Promise<void>;
+        holdForSourceTransition(): Promise<void>;
         clear(): Promise<void>;
         takeWidgetCommand(): Promise<{ command?: string }>;
         setKeepAwake(options: { enabled: boolean }): Promise<void>;
@@ -25,16 +27,17 @@
     let {
         uri, track, paused = $bindable(true), currentTime = $bindable(0), duration = $bindable(0),
         restoreAt = $bindable<number | null>(null), volume = 1, keepAwake = false,
-        onended, ontimeupdate, onerror,
+        live = false, loading = false, onready, onended, ontimeupdate, onerror,
     }: {
         uri?: string; track: Song | null; paused?: boolean; currentTime?: number; duration?: number;
         restoreAt?: number | null; volume?: number; keepAwake?: boolean;
-        onended: () => void; ontimeupdate: () => void; onerror: (error: Error) => void;
+        live?: boolean; loading?: boolean; onready?: () => void; onended: () => void; ontimeupdate: () => void; onerror: (error: Error) => void;
     } = $props();
 
     let ready = $state(false);
     let loadedUri: string | undefined;
     let loadedId: string | undefined;
+    let holdingFor: string | undefined;
     let nativePosition = 0;
     let endedFor: string | undefined;
     let revision: string;
@@ -57,15 +60,18 @@
                 if (state.id !== track?.id || !uri || uri !== loadedUri || state.revision !== revision) return;
                 pendingSource = false;
                 nativePosition = state.position;
-                currentTime = state.position;
-                duration = state.duration;
+                currentTime = live ? 0 : state.position;
+                duration = live ? 0 : state.duration;
                 // A new UI intent can exist before the effect has sent it to Android.
                 if (paused === requestedPaused) {
                     requestedPaused = state.paused;
                     paused = state.paused;
                 }
                 ontimeupdate();
-                if (state.ready && restoreAt !== null) restoreAt = null;
+                if (state.ready) {
+                    onready?.();
+                    if (restoreAt !== null) restoreAt = null;
+                }
                 if (state.ended && endedFor !== state.id) { endedFor = state.id; onended(); }
                 if (!state.ended) endedFor = undefined;
             }),
@@ -105,7 +111,16 @@
         if (!ready) return;
         const nextUri = uri;
         const song = track;
-        if (loadedUri === nextUri && loadedId === song?.id) return;
+        if (!nextUri && song && loading) {
+            if (loadedUri && holdingFor !== song.id) {
+                holdingFor = song.id;
+                void native.holdForSourceTransition().catch(() => {});
+            }
+            return;
+        }
+        const wasHolding = holdingFor !== undefined;
+        holdingFor = undefined;
+        if (!wasHolding && loadedUri === nextUri && loadedId === song?.id) return;
         loadedUri = nextUri;
         loadedId = song?.id;
         endedFor = undefined;
@@ -131,7 +146,7 @@
         });
     });
     $effect(() => {
-        if (ready) void native.setAudioEffects({ bands: [...audioEffects.bands], leveling: audioEffects.leveling }).catch(() => {});
+        if (ready && isAndroid) void native.setAudioEffects({ bands: [...audioEffects.bands], leveling: audioEffects.leveling }).catch(() => {});
     });
     $effect(() => {
         if (ready) void native.setVolume({ volume: volume * volume }).catch(onerror);
@@ -140,11 +155,11 @@
         if (ready) void native.setKeepAwake({ enabled: !!uri && keepAwake && !paused }).catch(onerror);
     });
     $effect(() => {
-        if (ready) void native.setWidgetTheme({ theme: androidPreferences.widgetTheme }).catch(() => {});
+        if (ready && isAndroid) void native.setWidgetTheme({ theme: androidPreferences.widgetTheme }).catch(() => {});
     });
     $effect(() => {
         const position = currentTime;
-        if (ready && uri && !pendingSource && Math.abs(position - nativePosition) > 0.8) {
+        if (!live && ready && uri && !pendingSource && Math.abs(position - nativePosition) > 0.8) {
             nativePosition = position;
             void native.seek({ position }).catch(onerror);
         }

@@ -63,6 +63,7 @@
     /* Window chrome. The OS title bar is hidden; the app draws its own bar
        (TitleBar.svelte) and window controls are native overlays. */
     --titlebar-h: 36px;
+    --workspace-bar-h: var(--titlebar-h);
     /* Space taken by the native window buttons: traffic lights on the left on
        macOS, minimise/maximise/close on the right elsewhere. On Windows and
        Linux the Window Controls Overlay reports its own width; the minimum
@@ -86,28 +87,26 @@
     --wc-right: 116px;
 }
 
-[data-os="android"] {
+:is([data-os="android"], [data-os="ios"]) {
     --titlebar-h: env(safe-area-inset-top, 0px);
     --window-radius: 0px;
 }
 
-[data-os="android"] .capsule {
+:is([data-os="android"], [data-os="ios"]) .capsule {
     bottom: calc(12px + env(safe-area-inset-bottom, 0px));
     max-width: calc(100vw - 24px);
 }
 
-[data-os="android"] .world main {
+:is([data-os="android"], [data-os="ios"]) .world main {
     padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
     scroll-padding-bottom: calc(120px + env(safe-area-inset-bottom, 0px));
 }
-[data-os="android"] .world:has(.capsule.expanded) main {
+:is([data-os="android"], [data-os="ios"]) .world:has(.capsule.expanded) main {
     padding-bottom: calc(240px + env(safe-area-inset-bottom, 0px));
     scroll-padding-bottom: calc(240px + env(safe-area-inset-bottom, 0px));
 }
 
-/* Linux: a transparent window around a rounded, clipped app shell, since the
-   window manager doesn't round frameless windows. */
-[data-os="linux"] html,
+/* The transparent Linux window lets the compositor show the rounded shell. */
 [data-os="linux"] body {
     background: transparent;
 }
@@ -117,7 +116,6 @@
 [data-os="linux"] #shell {
     background: var(--bg);
     border-radius: var(--window-radius);
-    /* Also makes fixed-position layers relative to the shell, so they're clipped too. */
     clip-path: inset(0 round var(--window-radius));
 }
 [data-maximized="true"] #shell,

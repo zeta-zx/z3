@@ -1,8 +1,10 @@
 <script lang="ts">
+    import { onDestroy, untrack } from "svelte";
     import Icon from "$lib/components/Icon.svelte";
     import Cover from "$lib/components/Cover.svelte";
     import Slider from "$lib/components/Slider.svelte";
     import LyricsView from "$lib/components/LyricsView.svelte";
+    import { isLiveRadio } from "$lib/live-radio";
     import ShaderCanvas from "$lib/components/ShaderCanvas.svelte";
     import MusicVideoPlayer from "$lib/components/MusicVideoPlayer.svelte";
     import ArtistLinks from "$lib/components/ArtistLinks.svelte";
@@ -12,6 +14,7 @@
         nextTrack,
         previousTrack,
         isNextTrackAvailable,
+        isPreviousTrackAvailable,
         toggleShuffle,
         cycleRepeat,
         seek,
@@ -45,7 +48,8 @@
     );
     const track = $derived((remoteControl ? peers.remote?.song : playerState.currentTrack) ?? peers.remote?.song ?? null);
     const fav = $derived(track ? libraryState.isFavourite(track.id) : false);
-    const mode = $derived(ui.nowPlayingMode);
+    const live = $derived(isLiveRadio(track?.id));
+    const mode = $derived(live ? "visualizer" : ui.nowPlayingMode);
     const pack = $derived(VISUALIZER_PACKS.find((p) => p.id === ui.visualizerPack) ?? VISUALIZER_PACKS[0]);
     const artSrc = $derived(
         peers.remote?.song?.id === track?.id && playerState.currentTrack?.id !== track?.id
@@ -60,6 +64,8 @@
     let requestedVideoTrack = $state("");
     let videoEntryTime = $state(0);
     let videoEntryPlaying = $state(true);
+    const searchPick = $derived(ui.videoSearchPick?.trackId === track?.id ? ui.videoSearchPick : null);
+    onDestroy(() => { ui.videoSearchPick = null; });
     const videoRequested = $derived(mode === "video");
 
     // Hide chrome when the mouse is idle (visualizer mode).
@@ -121,6 +127,15 @@
 
     async function loadVideosForTrack(current: Song) {
         requestedVideoTrack = current.id;
+        const pick = searchPick;
+        if (pick) {
+            ++videoRequest;
+            selectedVideo = pick.video;
+            videos = pick.results;
+            videoError = "";
+            videoLoading = false;
+            return;
+        }
         selectedVideo = null;
         videos = [];
         videoError = "";
@@ -137,7 +152,12 @@
             videos = list;
             selectedVideo = bestVideoForTrack(current, list) ?? (list[0] ?? null);
         } catch (error) {
-            if (request === videoRequest) videoError = error instanceof Error ? error.message : String(error);
+            if (request === videoRequest) {
+                if (/^yt:[\w-]{11}$/.test(current.id)) {
+                    videos = [current];
+                    selectedVideo = current;
+                } else videoError = error instanceof Error ? error.message : String(error);
+            }
         } finally {
             if (request === videoRequest) videoLoading = false;
         }
@@ -150,15 +170,18 @@
             videoEntryTime = playerState.currentTime || 0;
             videoEntryPlaying = !playerState.paused;
         }
+        if (m !== "video") ui.videoSearchPick = null;
         prevMode = m;
     });
 
     $effect(() => {
         const current = track;
         if (!videoRequested || !current || requestedVideoTrack === current.id) return;
-        videoEntryTime = playerState.currentTime || 0;
-        videoEntryPlaying = !playerState.paused;
-        void loadVideosForTrack(current);
+        untrack(() => {
+            videoEntryTime = searchPick ? 0 : playerState.currentTime || 0;
+            videoEntryPlaying = !!searchPick || !playerState.paused || playerState.isLoading;
+            void loadVideosForTrack(current);
+        });
     });
 
     function retryVideoSearch() {
@@ -207,25 +230,27 @@
                 <span class="from-label">Playing from</span>
                 <span class="from-name ellipsis">{playerState.currentPlaylist.name}</span>
             {:else}
-                <span class="from-label">Now playing</span>
+                <span class="from-label">{live ? "Live radio" : "Now playing"}</span>
             {/if}
         </div>
-        <div class="top-right">
-            <div class="segmented">
-                <button aria-pressed={mode === "lyrics"} onclick={() => (ui.nowPlayingMode = "lyrics")}>
-                    <Icon name="mic-vocal" /> Lyrics
-                </button>
-                <button aria-pressed={mode === "stage"} onclick={() => (ui.nowPlayingMode = "stage")}>
-                    <Icon name="blend" /> Stage
-                </button>
-                <button aria-pressed={mode === "visualizer"} onclick={() => (ui.nowPlayingMode = "visualizer")}>
-                    <Icon name="audio-waveform" /> Visualizer
-                </button>
-                <button aria-pressed={mode === "video"} onclick={() => (ui.nowPlayingMode = "video")}>
-                    <Icon name="film" /> Video
-                </button>
+        {#if !live}
+            <div class="top-right">
+                <div class="segmented">
+                    <button aria-pressed={mode === "lyrics"} onclick={() => (ui.nowPlayingMode = "lyrics")}>
+                        <Icon name="mic-vocal" /> Lyrics
+                    </button>
+                    <button aria-pressed={mode === "stage"} onclick={() => (ui.nowPlayingMode = "stage")}>
+                        <Icon name="blend" /> Stage
+                    </button>
+                    <button aria-pressed={mode === "visualizer"} onclick={() => (ui.nowPlayingMode = "visualizer")}>
+                        <Icon name="audio-waveform" /> Visualizer
+                    </button>
+                    <button aria-pressed={mode === "video"} onclick={() => (ui.nowPlayingMode = "video")}>
+                        <Icon name="film" /> Video
+                    </button>
+                </div>
             </div>
-        </div>
+        {/if}
         {#if mode === "stage" || mode === "visualizer"}
             <div class="packs-bar">
                 <div class="segmented packs">
@@ -309,6 +334,7 @@
                 loadingVideos={videoLoading}
                 {videoError}
                 {idle}
+                standalone={!!searchPick}
                 entryTime={videoEntryTime}
                 entryPlaying={videoEntryPlaying}
                 onselectvideo={selectVideo}
@@ -355,54 +381,65 @@
                 {#key track.id}
                     <h1 class="ellipsis" title={track.title} in:fly={{ y: 10, duration: 500 }}>{track.title}</h1>
                     <p class="ellipsis" in:fly={{ y: 10, duration: 500, delay: 60 }}>
-                        <ArtistLinks
-                            artists={track.artists}
-                            album={track.album}
-                            showAlbum={mode === "lyrics"}
-                            providerHint={track.id.startsWith("js:") ? "js" : "yt"}
-                        />
+                        {#if live}
+                            Live radio
+                        {:else}
+                            <ArtistLinks
+                                artists={track.artists}
+                                album={track.album}
+                                showAlbum={mode === "lyrics"}
+                                providerHint={track.id.startsWith("js:") ? "js" : "yt"}
+                            />
+                        {/if}
                     </p>
                 {/key}
             </div>
-            <button class="icon-btn fav" class:is-fav={fav} title="Favourite" onclick={() => libraryState.toggleFavourite(track)}>
-                <Icon name="heart" />
-            </button>
-            <button class="icon-btn" title="More" onclick={(e) => ui.openMenuAt(e.currentTarget, trackMenu(track, { playlist: playerState.currentPlaylist }))}>
-                <Icon name="ellipsis" />
-            </button>
+            {#if !live}
+                <button class="icon-btn fav" class:is-fav={fav} title="Favourite" onclick={() => libraryState.toggleFavourite(track)}>
+                    <Icon name="heart" />
+                </button>
+                <button class="icon-btn" title="More" onclick={(e) => ui.openMenuAt(e.currentTarget, trackMenu(track, { playlist: playerState.currentPlaylist }))}>
+                    <Icon name="ellipsis" />
+                </button>
+            {/if}
         </div>
     {/if}
 {/snippet}
 
 {#snippet controls()}
     <div class="ctl">
-        <div class="progress">
-            <Slider value={playerState.currentTime} max={playerState.duration || 0} onchange={seek} format={formatTime} label="Seek" />
-            <div class="times">
-                <span>{formatTime(playerState.currentTime)}</span>
-                <span>-{formatTime(Math.max(0, (playerState.duration || 0) - playerState.currentTime))}</span>
+        {#if !live}
+            <div class="progress">
+                <Slider value={playerState.currentTime} max={playerState.duration || 0} onchange={seek} format={formatTime} label="Seek" />
+                <div class="times">
+                    <span>{formatTime(playerState.currentTime)}</span>
+                    <span>-{formatTime(Math.max(0, (playerState.duration || 0) - playerState.currentTime))}</span>
+                </div>
             </div>
-        </div>
+        {/if}
         <div class="buttons">
-            <button class="icon-btn" class:on={playerState.shuffle} title="Shuffle" onclick={toggleShuffle}><Icon name="shuffle" /></button>
-            <button class="icon-btn xl" title="Previous" onclick={previousTrack}><Icon name="skip-back" /></button>
-            <button class="big-play" title="Play/Pause" disabled={playerState.isLoading} onclick={togglePlay}>
+            {#if !live}<button class="icon-btn" class:on={playerState.shuffle} title="Shuffle" onclick={toggleShuffle}><Icon name="shuffle" /></button>{/if}
+            {#if !live || isPreviousTrackAvailable()}<button class="icon-btn xl" title="Previous" onclick={previousTrack}><Icon name="skip-back" /></button>{/if}
+            <button class="big-play" title={live ? (playerState.paused ? "Tune in" : "Stop radio") : "Play/Pause"}
+                disabled={playerState.isLoading && !live} onclick={togglePlay}>
                 {#if playerState.isLoading}
                     <span class="spin"><Icon name="loader-circle" /></span>
                 {:else}
-                    <Icon name={playerState.paused ? "play" : "pause"} />
+                    <Icon name={playerState.paused ? "play" : live ? "square" : "pause"} />
                 {/if}
             </button>
-            <button class="icon-btn xl" title="Next" disabled={!isNextTrackAvailable()} onclick={nextTrack}><Icon name="skip-forward" /></button>
-            <button class="icon-btn" class:on={playerState.repeat !== "off"} title="Repeat: {playerState.repeat}" onclick={cycleRepeat}>
-                <Icon name={playerState.repeat === "one" ? "repeat-1" : "repeat"} />
-            </button>
+            {#if !live || isNextTrackAvailable()}<button class="icon-btn xl" title="Next" disabled={!isNextTrackAvailable()} onclick={nextTrack}><Icon name="skip-forward" /></button>{/if}
+            {#if !live}
+                <button class="icon-btn" class:on={playerState.repeat !== "off"} title="Repeat: {playerState.repeat}" onclick={cycleRepeat}>
+                    <Icon name={playerState.repeat === "one" ? "repeat-1" : "repeat"} />
+                </button>
+            {/if}
         </div>
         <div class="vol">
             <button class="icon-btn sm" onclick={toggleMute} title="Mute"><Icon name={playerState.muted || !playerState.volume ? "volume-x" : "volume-1"} /></button>
             <Slider value={playerState.muted ? 0 : playerState.volume} max={1} live onchange={setVolume} label="Volume" />
             <Icon name="volume-2" />
-            <AirPlayButton disabled={!playerState.stream?.data?.byteLength} />
+            <AirPlayButton />
         </div>
     </div>
 {/snippet}
@@ -844,21 +881,21 @@
         }
     }
     @media (max-width: 600px) {
-        :global([data-os="android"]) .top {
+        :global(:is([data-os="android"], [data-os="ios"])) .top {
             grid-template-columns: auto 1fr;
             padding: calc(12px + env(safe-area-inset-top, 0px)) 16px 12px;
         }
-        :global([data-os="android"]) .from { justify-self: center; max-width: 70vw; }
-        :global([data-os="android"]) .top-right { grid-column: 1 / -1; justify-content: center; margin-top: 10px; }
-        :global([data-os="android"]) .packs-bar {
+        :global(:is([data-os="android"], [data-os="ios"])) .from { justify-self: center; max-width: 70vw; }
+        :global(:is([data-os="android"], [data-os="ios"])) .top-right { grid-column: 1 / -1; justify-content: center; margin-top: 10px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .packs-bar {
             position: static;
             translate: none;
             grid-column: 1 / -1;
             justify-self: center;
             margin-top: 8px;
         }
-        :global([data-os="android"]) .packs { display: flex; }
-        :global([data-os="android"]) .stage {
+        :global(:is([data-os="android"], [data-os="ios"])) .packs { display: flex; }
+        :global(:is([data-os="android"], [data-os="ios"])) .stage {
             display: flex;
             flex-direction: column;
             align-items: center;
@@ -866,33 +903,33 @@
             overflow-y: auto;
             padding: 0 20px calc(20px + env(safe-area-inset-bottom, 0px));
         }
-        :global([data-os="android"]) .left { flex-shrink: 0; }
-        :global([data-os="android"]) .stage:not(.no-lyrics) .right {
+        :global(:is([data-os="android"], [data-os="ios"])) .left { flex-shrink: 0; }
+        :global(:is([data-os="android"], [data-os="ios"])) .stage:not(.no-lyrics) .right {
             display: block;
             flex-shrink: 0;
             width: 100%;
             height: 60dvh;
         }
-        :global([data-os="android"]) .split { grid-template-columns: 1fr; overflow-y: auto; }
-        :global([data-os="android"]) .vis-pane { min-height: 320px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .split { grid-template-columns: 1fr; overflow-y: auto; }
+        :global(:is([data-os="android"], [data-os="ios"])) .vis-pane { min-height: 320px; }
     }
-    :global([data-os="android"]) .vis .top {
+    :global(:is([data-os="android"], [data-os="ios"])) .vis .top {
         background: linear-gradient(180deg, rgb(7 6 11 / 0.86), rgb(7 6 11 / 0.45));
         backdrop-filter: blur(12px);
     }
-    :global([data-os="android"]) .vis-bottom {
+    :global(:is([data-os="android"], [data-os="ios"])) .vis-bottom {
         background: linear-gradient(0deg, rgb(7 6 11 / 0.94), rgb(7 6 11 / 0.64) 75%, transparent);
     }
     @media (max-width: 600px) and (orientation: portrait) {
-        :global([data-os="android"]) .left { gap: 16px; }
-        :global([data-os="android"]) .art-slot {
+        :global(:is([data-os="android"], [data-os="ios"])) .left { gap: 16px; }
+        :global(:is([data-os="android"], [data-os="ios"])) .art-slot {
             width: min(100%, max(140px, calc(100dvh - 380px)));
             align-self: center;
         }
     }
     @media (orientation: landscape) and (max-height: 600px) {
-        :global([data-os="android"]) .stage { display: block; overflow-y: auto; }
-        :global([data-os="android"]) .left {
+        :global(:is([data-os="android"], [data-os="ios"])) .stage { display: block; overflow-y: auto; }
+        :global(:is([data-os="android"], [data-os="ios"])) .left {
             display: grid;
             grid-template-columns: minmax(120px, 200px) minmax(0, 1fr);
             align-items: center;
@@ -900,7 +937,7 @@
             margin: 0 auto 20px;
             gap: 16px;
         }
-        :global([data-os="android"]) .art-slot { grid-row: 1 / span 2; }
-        :global([data-os="android"]) .stage:not(.no-lyrics) .right { display: block; width: 100%; height: 60dvh; }
+        :global(:is([data-os="android"], [data-os="ios"])) .art-slot { grid-row: 1 / span 2; }
+        :global(:is([data-os="android"], [data-os="ios"])) .stage:not(.no-lyrics) .right { display: block; width: 100%; height: 60dvh; }
     }
 </style>

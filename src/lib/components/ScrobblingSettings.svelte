@@ -44,7 +44,7 @@
                 <button class="btn" disabled={busy} onclick={() => run(connectLastfm)}>Restart authorization</button>
             </div>
         {:else}
-            <p class="muted">Authorize Zeta in Last.fm. Your password stays in your browser.</p>
+            <p class="muted">Send plays and now-playing updates to Last.fm. No Pro subscription is needed.</p>
             <button class="btn" disabled={busy || !status?.lastfm.configured} onclick={() => run(connectLastfm)}><Icon name="external-link" /> Connect Last.fm</button>
             {#if status && !status.lastfm.configured}<small class="subtle">Last.fm is not configured in this build.</small>{/if}
         {/if}

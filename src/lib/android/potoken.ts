@@ -1,4 +1,6 @@
 import { CapacitorHttp, registerPlugin } from '@capacitor/core';
+import { isAndroid } from '../platform';
+import { youtubeHttp } from './youtube-http';
 import { parseLooseJSON, USER_AGENT } from 'bgutils-js/utils';
 
 const verifier = registerPlugin<{
@@ -8,8 +10,9 @@ const verifier = registerPlugin<{
 let challenge: Promise<{ html: string; interpreter: string; expires: number }> | undefined;
 
 async function getText(url: string): Promise<string> {
-    const result = await CapacitorHttp.get({
-        url, headers: { 'User-Agent': USER_AGENT, 'Accept-Language': 'en-US,en;q=0.7' },
+    const headers = { 'User-Agent': USER_AGENT, 'Accept-Language': 'en-US,en;q=0.7' };
+    const result = isAndroid ? await youtubeHttp.request({ url, headers, method: 'GET' }) : await CapacitorHttp.get({
+        url, headers,
         responseType: 'text', connectTimeout: 8000, readTimeout: 8000,
     });
     if (result.status !== 200 || typeof result.data !== 'string') throw new Error('YouTube verification data was unavailable.');
